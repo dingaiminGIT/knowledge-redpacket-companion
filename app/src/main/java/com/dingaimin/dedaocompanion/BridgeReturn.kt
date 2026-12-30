@@ -100,7 +100,11 @@ object BridgeReturn {
                             NOTIFICATION,
                             Notification.Builder(app, CHANNEL)
                                 .setSmallIcon(android.R.drawable.stat_notify_sync)
-                                .setContentTitle(if (success) "红包已刷新" else "红包确认未完成")
+                                .setContentTitle(when (prefs.getString("scan_source", "")) {
+                                    "bridge_partial" -> "部分红包信息待确认"
+                                    "bridge_empty" -> "暂无有效红包"
+                                    else -> if (success) "红包已刷新" else "红包确认未完成"
+                                })
                                 .setContentText("自动返回未成功，点此回到知识红包伴侣")
                                 .setContentIntent(pending)
                                 .setAutoCancel(true)

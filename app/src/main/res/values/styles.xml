@@ -7,4 +7,14 @@
         <item name="android:statusBarColor">#F5F6F8</item>
         <item name="android:windowLightStatusBar">true</item>
     </style>
+
+    <style name="BottomSheetDialogTheme" parent="android:style/Theme.Material.Light.Dialog">
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsFloating">true</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:backgroundDimAmount">0.45</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:windowCloseOnTouchOutside">true</item>
+    </style>
 </resources>

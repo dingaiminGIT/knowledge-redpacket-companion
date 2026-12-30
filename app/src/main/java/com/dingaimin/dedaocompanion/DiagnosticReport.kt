@@ -30,7 +30,7 @@ object DiagnosticReport {
             .putString("bridge_stage", safe(stage))
             .putString("bridge_detail", safe(detail))
             .putLong("bridge_stage_at", System.currentTimeMillis())
-            .commit()
+            .apply()
     }
 
     fun build(context: Context): String {
@@ -111,10 +111,12 @@ object DiagnosticReport {
             .append("监控采样来源: ")
             .append(probe.getString("playback_monitor_last_source", "-"))
             .append('\n')
-        report
-            .append("下一条启动尝试: ")
-            .append(probe.getInt("playback_monitor_open_attempts", 0))
-            .append('\n')
+        report.append("请求序号 ").append(probe.getLong("request_seq", 0)).append('\n')
+        report.append("最近实报位置(ms) ").append(probe.getLong("playback_monitor_reported_position", -1L)).append('\n')
+        report.append("最近估算位置(ms) ").append(probe.getLong("playback_monitor_last_position", -1L)).append('\n')
+        report.append("守护错误 ").append(probe.getString("guard_error", "-")).append('\n')
+        report.append("待重试原因 ").append(probe.getString("request_retry", "-")).append('\n')
+        report.append("最近完整同步 ").append(time(probe.getLong("scan_success_at", 0L))).append('\n')
         report
             .append("最近衔接阶段: ")
             .append(probe.getString("playback_transition_stage", "-"))

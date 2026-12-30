@@ -11,6 +11,9 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import java.util.LinkedHashMap
 import java.util.Locale
 import org.json.JSONArray
@@ -24,6 +27,10 @@ import org.json.JSONObject
  * allow-listed playback metadata back here. Credentials and response bodies never leave 得到.
  */
 class DedaoBridgeServer private constructor(private val context: Context) {
+    private val prefs = context.getSharedPreferences("page_probe", Context.MODE_PRIVATE)
+    private val attempt = prefs.getString("scan_attempt_id", null)
+    private fun current() = !closed && prefs.getBoolean("scan_requested", false) &&
+        prefs.getString("scan_attempt_id", null) == attempt
     private val nonce: String
     private var serverSocket: ServerSocket? = null
     @Volatile private var closed: Boolean = false
@@ -133,13 +140,19 @@ class DedaoBridgeServer private constructor(private val context: Context) {
             return false
         }
         DiagnosticReport.mark(context, "result_received", "bytes=" + length)
+        if (!current()) {
+            respond(socket, 409, "application/json", "{}")
+            return true
+        }
         val saved: Int = storeSanitized(String(body, StandardCharsets.UTF_8))
-        if (saved <= 0) {
-            finishFailure("没有查询到当前可播放的知识红包")
+        if (saved < 0) {
+            finishFailure("同步失败，请重试")
             respond(socket, 422, "application/json", "{\"ok\":false}")
         } else {
             respond(socket, 200, "application/json", "{\"ok\":true}")
-            DiagnosticReport.mark(context, "result_saved", "count=" + saved)
+            val pages = prefs.getInt("scan_pages", 0)
+            val cached = prefs.getInt("scan_expiry_cached", 0)
+            DiagnosticReport.mark(context, "result_saved", "count=$saved pages=$pages cached=$cached")
             returnToCompanion(true)
         }
         return true
@@ -149,7 +162,7 @@ class DedaoBridgeServer private constructor(private val context: Context) {
         try {
             val root: JSONObject = JSONObject(body)
             val submitted: JSONArray? = root.optJSONArray("items")
-            if (submitted == null) return 0
+            if (submitted == null) return -1
             val stored: JSONArray = JSONArray()
             val seen: LinkedHashMap<String, Boolean> = LinkedHashMap<String, Boolean>()
             var i: Int = 0
@@ -186,26 +199,49 @@ class DedaoBridgeServer private constructor(private val context: Context) {
                 stored.put(item.toJson())
                 i++
             }
-            if (stored.length() == 0) return 0
-            context
-                .getSharedPreferences("page_probe", Context.MODE_PRIVATE)
-                .edit()
-                .putString("scan_items", stored.toString())
-                .putInt("scan_count", stored.length())
-                .putInt(
-                    "scan_expired_skipped",
-                    Math.max(0, root.optInt("examined", stored.length()) - stored.length()),
-                )
-                .putBoolean("scan_requested", false)
-                .remove("scan_return_to_app")
-                .putString("scan_source", "authenticated_bridge")
-                .putString("scan_status", "已由得到确认 " + stored.length() + " 条有效红包")
-                .putLong("scan_finished_at", System.currentTimeMillis())
-                .commit()
-            return stored.length()
+            val incoming = QueueStore.decode(stored.toString())
+            val prevStamp = prefs.getLong("scan_success_at", 0L)
+            val prevDate = if (prevStamp > 0L) Instant.ofEpochMilli(prevStamp).atZone(ZoneId.systemDefault()).toLocalDate() else null
+            val listCapped = root.optBoolean("listCapped")
+            val result = SyncPolicy.merge(
+                QueueStore.readScannedItems(prefs.getString("scan_items", "[]").orEmpty()),
+                incoming,
+                root.optString("status"),
+                root.optBoolean("listComplete"),
+                submitted.length(),
+                listCapped,
+                prevDate,
+                LocalDate.now(),
+            )
+            if (result.outcome == SyncPolicy.Outcome.FAILED) return -1
+            val status = when (result.outcome) {
+                SyncPolicy.Outcome.EMPTY -> "已确认暂无有效红包"
+                SyncPolicy.Outcome.PARTIAL -> "部分结果待确认"
+                else -> "已由得到确认 ${result.items.size} 条有效红包"
+            }
+            val now = System.currentTimeMillis()
+            val encodedItems = JSONArray(result.items.map { it.toJson() }).toString()
+            val edit = prefs.edit()
+                .putString("scan_items", encodedItems)
+                .putStringSet("scan_stale_dates", result.stale)
+                .putInt("scan_count", result.items.size)
+                .putInt("scan_pages", root.optInt("pages", 0).coerceAtLeast(0))
+                .putInt("scan_expiry_cached", root.optInt("expiryCached", 0).coerceAtLeast(0))
+                .putInt("scan_expired_skipped", (root.optInt("examined") - incoming.size).coerceAtLeast(0))
+                .putBoolean("scan_requested", false).remove("scan_return_to_app")
+                .putString("scan_source", result.outcome.source).putString("scan_status", status)
+                .putLong("scan_finished_at", now)
+            if (result.confirmed) edit.putLong("scan_success_at", now)
+            if (result.confirmed || (root.optBoolean("listComplete") || listCapped) && submitted.length() == incoming.size)
+                edit.putBoolean("rights_verified", true)
+            synchronized(LOCK) {
+                if (!current() || !edit.commit()) return -1
+            }
+            QueueStore.seedScannedItems(encodedItems, result.items)
+            return result.items.size
         } catch (error: Exception) {
             DiagnosticReport.mark(context, "result_parse_failed", error.javaClass.getSimpleName())
-            return 0
+            return -1
         }
     }
 
@@ -216,6 +252,7 @@ class DedaoBridgeServer private constructor(private val context: Context) {
     }
 
     private fun finishFailure(status: String) {
+        if (!current()) return
         val preferences: SharedPreferences =
             context.getSharedPreferences("page_probe", Context.MODE_PRIVATE)
         preferences
@@ -223,6 +260,7 @@ class DedaoBridgeServer private constructor(private val context: Context) {
             .putBoolean("scan_requested", false)
             .remove("scan_return_to_app")
             .putString("scan_source", "bridge_failed")
+            .putLong("scan_finished_at", System.currentTimeMillis())
             .putString("scan_status", status)
             .apply()
         DiagnosticReport.mark(context, "bridge_failed", status)
@@ -230,7 +268,7 @@ class DedaoBridgeServer private constructor(private val context: Context) {
     }
 
     private fun returnToCompanion(success: Boolean) {
-        BridgeReturn.request(context, success)
+        if (!closed && prefs.getString("scan_attempt_id", null) == attempt) BridgeReturn.request(context, success)
     }
 
     @Throws(IOException::class)
@@ -277,6 +315,24 @@ class DedaoBridgeServer private constructor(private val context: Context) {
         else String(output.toByteArray(), StandardCharsets.US_ASCII)
     }
 
+    private fun knownExpiryJson(): String {
+        val stamp = prefs.getLong("scan_success_at", 0L)
+        if (stamp <= 0L) return "{}"
+        val confirmedDate = Instant.ofEpochMilli(stamp).atZone(ZoneId.systemDefault()).toLocalDate()
+        val staleKeys = prefs.getStringSet("scan_stale_dates", emptySet()).orEmpty()
+        val cachedItems = QueueStore.readScannedItems(prefs.getString("scan_items", "[]").orEmpty())
+        val map = SyncPolicy.buildKnownExpiryMap(cachedItems, confirmedDate, LocalDate.now(), staleKeys)
+        if (map.isEmpty()) return "{}"
+        val obj = JSONObject()
+        for ((audioId, info) in map) {
+            val entry = JSONObject()
+            entry.put("expiresOn", info.expiresOn)
+            if (info.claimedAtSeconds > 0L) entry.put("claimedAt", info.claimedAtSeconds)
+            obj.put(audioId, entry)
+        }
+        return obj.toString().replace("</", "<\\/")
+    }
+
     private fun page(): String {
         return """
                 <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -284,48 +340,124 @@ class DedaoBridgeServer private constructor(private val context: Context) {
                 body{font-family:sans-serif;background:#fafafa;color:#1d1f24;display:flex;min-height:90vh;align-items:center;justify-content:center;margin:0}
                 main{text-align:center;padding:28px}.dot{color:#ff6a2a;font-size:34px}p{color:#70747e;font-size:14px}a{display:none;margin:28px auto 0;padding:14px 26px;border-radius:10px;background:#ff6a2a;color:white;text-decoration:none;font-weight:700}
                 </style></head><body><main><div class="dot">●</div><h3>正在确认有效红包</h3><p id="s">正在连接得到…</p><a id="r" href="dedaocompanion://bridge/complete">返回知识红包伴侣</a></main><script>
-                (()=>{const out={items:[],examined:0},seen=new Set();let nativeBridge=null;
+                (()=>{const out={items:[],examined:0,pages:0,expiryCached:0,status:'failed',listComplete:false,listCapped:false},deadline=Date.now()+40000,seen=new Set(),knownExpiryMap=window.__KNOWN_EXPIRY__||/*KNOWN_EXPIRY_MAP*/{};let nativeBridge=null;
                 const event=stage=>fetch('/event/%NONCE%?stage='+stage,{cache:'no-store'}).catch(()=>{});
                 const parse=v=>{if(typeof v==='string'){try{return JSON.parse(v)}catch(e){return v}}return v};
                 const walk=(v,fn,depth=0)=>{v=parse(v);if(!v||depth>12)return;if(Array.isArray(v)){v.forEach(x=>walk(x,fn,depth+1));return}if(typeof v==='object'){fn(v);Object.keys(v).forEach(k=>walk(v[k],fn,depth+1))}};
                 const expiry=response=>{let value='';walk(response,o=>{if(!value&&typeof o.red_packet_expire_day==='string')value=o.red_packet_expire_day.trim()});return value};
-                const collect=response=>{walk(response,o=>{if(!o.authority_intro||typeof o.authority_intro.red_packet_rights!=='boolean')return;out.examined++;
-                  if(o.authority_intro.red_packet_rights!==true)return;const a=o.is_article_collection&&o.article_item?o.article_item:o;
+                const cachedExpiry=item=>{const entry=knownExpiryMap[item.audioId]||knownExpiryMap[item.id];if(!entry)return '';if(typeof entry==='string')return entry.trim();if(typeof entry==='object'&&typeof entry.expiresOn==='string'){if(entry.claimedAt>0&&item.claimedAt>0&&entry.claimedAt!==item.claimedAt)return '';return entry.expiresOn.trim()}return ''};
+                const collect=response=>{let added=0,expired=0;walk(response,o=>{if(!o.authority_intro||typeof o.authority_intro.red_packet_rights!=='boolean')return;out.examined++;
+                  if(o.authority_intro.red_packet_rights!==true){expired++;return;}const a=o.is_article_collection&&o.article_item?o.article_item:o;
                   const resource=a.resource||{},audio=String(resource.audio_id||'').trim(),id=String(a.id||a.product_id||'').trim(),title=String(a.product_title||a.title||'').trim();
-                  if(!audio||!id||!title)return;const key=String(a.product_type||o.product_type||0)+':'+id;if(seen.has(key))return;seen.add(key);
+                  if(!audio||!id||!title){out.incomplete=true;return;}const key=String(a.product_type||o.product_type||0)+':'+id;if(seen.has(key))return;seen.add(key);
                   const progress=(a.progress_intro||o.progress_intro||{}).progress;
+                  const directExp=typeof o.red_packet_expire_day==='string'?o.red_packet_expire_day.trim():(typeof a.red_packet_expire_day==='string'?a.red_packet_expire_day.trim():'');
                   out.items.push({hasRights:true,id,type:Number(a.product_type||o.product_type||0),course:String(o.product_title||o.title||''),title,
                     deepLink:String(a.dd_url||a.ddurl||o.dd_url||o.ddurl||''),audioId:audio,claimedAt:Number(o.collection_timestamp||0),
                     completed:a.is_finished===1||o.is_finished===1||Number(progress)>=100,
-                    parentId:Number(o.product_id||o.id||0),parentType:Number(o.product_type||0),expiresOn:''});});};
+                    parentId:Number(o.product_id||o.id||0),parentType:Number(o.product_type||0),expiresOn:directExp});added++;});return {added,expired};};
                 const more=response=>{let yes=false;walk(response,o=>{if(o.is_more===true||o.is_more===1)yes=true});return yes};
                 const cursor=response=>{let value=0;walk(response,o=>{const n=Number(o.collection_timestamp||0);if(n>0&&(value===0||n<value))value=n});return value};
                 const bridge=()=>new Promise((resolve,reject)=>{let tries=0;const ready=()=>{if(window.WebViewJavascriptBridge)return resolve(window.WebViewJavascriptBridge);if(++tries>80)return reject(Error('bridge unavailable'));setTimeout(ready,100)};ready()});
-                const load=(b,params,path='/mustard-view/v1/red_packet/category/list')=>new Promise((resolve,reject)=>{let done=false;const timer=setTimeout(()=>{if(!done)reject(Error('request timeout'))},10000);
+                const load=(b,params,path='/mustard-view/v1/red_packet/category/list')=>new Promise((resolve,reject)=>{let done=false;const timer=setTimeout(()=>{if(!done)reject(Error('request timeout'))},Math.max(1,Math.min(10000,deadline-Date.now())));
                   const message={sdkType:'network.load',seqid:'redpacket_'+Date.now()+'_'+Math.random(),data:{url:'${'$'}_ENTREE_DOMAIN_$'+path,method:'POST',proxyType:'gateway/entree',contentType:'application/json',params}};
                   try{b.send(message,r=>{done=true;clearTimeout(timer);resolve(parse(r))})}catch(e){clearTimeout(timer);reject(e)}});
-                const enrich=async b=>{let next=0;const worker=async()=>{while(next<out.items.length){const item=out.items[next++];try{if(item.parentId>0&&item.parentType>0){const response=await load(b,{article_id:Number(item.id),pid:item.parentId,ptype:item.parentType},'/bauhinia/v1/class/player/info');item.expiresOn=expiry(response)}}catch(e){}delete item.parentId;delete item.parentType}};
+                const query=async(b,params,path)=>{
+                  for(let attempt=0;attempt<2;attempt++){
+                    if(Date.now()>=deadline)throw Error('budget');
+                    try{
+                      const r=await load(b,params,path);
+                      if(!r||typeof r!=='object'||r.error||r.success===false||
+                         (r.code!=null&&![0,200].includes(Number(r.code))))throw Error('bad response');
+                      return r;
+                    }catch(e){if(attempt)throw e}
+                  }
+                };
+                const listPage=response=>{
+                  let array=null,hasMarker=false;
+                  const containers=[response,parse(response.data),parse(response.c),parse(response.result)];
+                  for(const o of containers){
+                    if(!o||typeof o!=='object')continue;
+                    if(o.error||o.success===false)throw Error('failed page');
+                    if('is_more' in o){
+                      if(![0,1,true,false].includes(o.is_more))throw Error('invalid cursor flag');
+                      hasMarker=true;
+                    }
+                    for(const k of ['items','list','red_packet_list','category_list']){
+                      if(Array.isArray(o[k])&&array===null)array=o[k];
+                    }
+                  }
+                  const count=out.examined;
+                  const stats=collect(response);
+                  if(!array&&out.examined===count)throw Error('unrecognized page');
+                  if(array&&array.length&&out.examined===count)throw Error('invalid rows');
+                  if(array&&array.length>out.examined-count)out.incomplete=true;
+                  if(!hasMarker&&out.examined-count>=20)out.incomplete=true;
+                  return stats;
+                };
+                const enrich=async b=>{let next=0;const worker=async()=>{while(next<out.items.length){const item=out.items[next++];try{if(!item.expiresOn){const hit=cachedExpiry(item);if(hit){item.expiresOn=hit;out.expiryCached++}else if(item.parentId>0&&item.parentType>0){const response=await query(b,{article_id:Number(item.id),pid:item.parentId,ptype:item.parentType},'/bauhinia/v1/class/player/info');item.expiresOn=expiry(response)}}}catch(e){}delete item.parentId;delete item.parentType}};
                   const workers=[];for(let i=0;i<Math.min(6,out.items.length);i++)workers.push(worker());await Promise.all(workers)};
                 const showReturn=success=>{const href='dedaocompanion://bridge/'+(success?'complete':'failed'),a=document.getElementById('r');a.href=href;a.style.display='block';
                   const navigate=()=>{try{if(nativeBridge){nativeBridge.send({sdkType:'jump.universal',seqid:'redpacket_return_'+Date.now(),data:{type:'scheme',route:href}},()=>{});return}}catch(e){}try{location.href=href}catch(e){}};
                   a.onclick=e=>{e.preventDefault();navigate()};setTimeout(navigate,250)};
-                const run=async()=>{try{await event('page_script_started');const b=await bridge();nativeBridge=b;await event('js_bridge_ready');document.getElementById('s').textContent='正在读取红包列表…';let max=0;for(let page=0;page<10;page++){const params={count:20,type:0};if(max>0)params.max_timestamp=max;
-                    const response=await load(b,params);collect(response);const next=cursor(response);if(!more(response)||!next||next===max)break;max=next;}
-                  document.getElementById('s').textContent='正在读取红包有效期…';const keepalive=setInterval(()=>event('expiry_query_active'),8000);await enrich(b);clearInterval(keepalive);
-                  await event('api_query_complete');document.getElementById('s').textContent='正在保存确认结果…';
-                  const result=await fetch('/result/%NONCE%',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(out)});
-                  if(!result.ok)throw Error('no playable items');document.getElementById('s').textContent='确认完成，正在返回伴侣。若未自动返回，请点击通知栏中的“红包已刷新”，或手动打开伴侣；结果已保存。';showReturn(true);
-                }catch(e){document.getElementById('s').textContent='确认失败，请返回伴侣应用重试';
-                  try{await fetch('/result/%NONCE%',{method:'POST',headers:{'Content-Type':'application/json'},body:'{"items":[],"examined":0}'})}catch(x){}
-                  showReturn(false);}};run();})();
+                const run=async()=>{
+                  const keepalive=setInterval(()=>event('query_active'),8000);
+                  let cleanComplete=false;
+                  try{
+                    await event('page_script_started');
+                    const b=await bridge();nativeBridge=b;
+                    await event('js_bridge_ready');
+                    document.getElementById('s').textContent='正在读取红包列表…';
+                    let max=0,listFailed=false,pages=0,consecutiveExpiredPages=0,earlyStopped=false;
+                    for(let page=0;page<10;page++){
+                      const params={count:20,type:0};
+                      if(max>0)params.max_timestamp=max;
+                      try {
+                        const response=await query(b,params);
+                        const stats=listPage(response);
+                        pages++;
+                        if(pages===1)event('list_fetching');
+                        if(!more(response)){out.listComplete=!out.incomplete;break}
+                        if(stats.added===0&&stats.expired>0)consecutiveExpiredPages++;
+                        else consecutiveExpiredPages=0;
+                        if(!out.incomplete&&((out.items.length>0&&consecutiveExpiredPages>=1)||consecutiveExpiredPages>=2)){earlyStopped=true;break}
+                        const next=cursor(response);
+                        if(!next||(max&&next>=max)){listFailed=true;break}
+                        max=next;
+                      }catch(e){listFailed=true;break}
+                    }
+                    out.pages=pages;
+                    if(!listFailed&&!out.listComplete&&!out.incomplete&&(pages===10||earlyStopped))out.listCapped=true;
+                    document.getElementById('s').textContent='正在读取红包有效期…';
+                    await enrich(b);
+                    cleanComplete=!listFailed&&!out.incomplete&&(out.listComplete||out.listCapped)&&out.items.every(x=>x.expiresOn);
+                    out.status=out.items.length
+                      ? (out.listComplete&&out.items.every(x=>x.expiresOn)?'complete':'partial')
+                      : ((out.listComplete||out.listCapped)?'empty':'failed');
+                    await event('api_query_complete');
+                  }catch(e){out.status='failed'}
+                  finally{clearInterval(keepalive)}
+                  let ok=false;
+                  try{
+                    const result=await fetch('/result/%NONCE%',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(out)});
+                    ok=result.ok&&out.status!=='failed';
+                  }catch(e){}
+                  document.getElementById('s').textContent=ok
+                    ? (cleanComplete
+                        ? (out.items.length?'已确认 '+out.items.length+' 条有效红包，正在返回伴侣。':'已确认暂无有效红包，正在返回伴侣。')
+                        : '部分信息待确认，正在返回伴侣。')
+                    : '确认失败，请返回伴侣应用重试';
+                  showReturn(ok);
+                };run();})();
                 </script></body></html>
                 """
+            .replace("/*KNOWN_EXPIRY_MAP*/{}", knownExpiryJson())
             .replace("%NONCE%", nonce)
     }
 
     private fun close() {
         closed = true
-        BridgeKeepAliveService.stop(context)
+        synchronized(LOCK) { if (active == this) BridgeKeepAliveService.stop(context) }
         if (serverSocket != null) {
             try {
                 serverSocket!!.close()
@@ -335,7 +467,7 @@ class DedaoBridgeServer private constructor(private val context: Context) {
 
     companion object {
         private val MAX_BODY_BYTES: Int = 512 * 1024
-        private val TIMEOUT_MS: Int = 30000
+        private val TIMEOUT_MS: Int = 50_000
         private val LOCK: Any = Any()
         private var active: DedaoBridgeServer? = null
 

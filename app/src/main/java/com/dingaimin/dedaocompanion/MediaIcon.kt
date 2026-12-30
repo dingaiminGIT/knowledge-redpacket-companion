@@ -19,6 +19,7 @@ class MediaIcon(private val kind: Kind, color: Int, private val size: Int) : Dra
         QUEUE,
         REMOVE,
         DRAG,
+        SKIP_IGNORE,
     }
 
     init {
@@ -59,6 +60,9 @@ class MediaIcon(private val kind: Kind, color: Int, private val size: Int) : Dra
                     )
                     y += 6
                 }
+            } else if (kind == Kind.SKIP_IGNORE) {
+                canvas.drawCircle(12f, 12f, 8f, paint)
+                canvas.drawLine(6.35f, 6.35f, 17.65f, 17.65f, paint)
             } else {
                 canvas.drawCircle(12f, 12f, 8f, paint)
                 canvas.drawLine(8f, 12f, 16f, 12f, paint)

@@ -1,9 +1,9 @@
 package com.dingaimin.dedaocompanion
 
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
 import java.util.ArrayList
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -11,79 +11,120 @@ object QueueStore {
     private val PREFS: String = "play_queue"
     private val ITEMS: String = "items"
     private val INDEX: String = "index"
+    private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "queue-store-io").apply { isDaemon = true }
+    }
+    private val saveLock = Any()
+    private var memoryItems: List<RedPacketItem>? = null
+    private var memoryIndex: Int = 0
+    private var memoryGeneration: Long = 0L
 
     fun save(context: Context, items: List<RedPacketItem>, index: Int) {
-        val array: JSONArray = JSONArray()
-        for (item: RedPacketItem in items) array.put(item.toJson())
-        context
-            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putString(ITEMS, array.toString())
-            .putInt(INDEX, index)
-            .apply()
+        val snapshot = items.toList()
+        val generation: Long
+        synchronized(saveLock) {
+            memoryItems = snapshot
+            memoryIndex = index
+            generation = ++memoryGeneration
+        }
+        val app = context.applicationContext
+        ioExecutor.execute {
+            val array = JSONArray()
+            for (item in snapshot) array.put(item.toJson())
+            val encoded = array.toString()
+            val shouldWrite = synchronized(saveLock) { generation == memoryGeneration }
+            if (!shouldWrite) return@execute
+            saved.seed(encoded, snapshot)
+            app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putString(ITEMS, encoded)
+                .putInt(INDEX, index)
+                .apply()
+        }
     }
 
     fun current(context: Context): RedPacketItem? {
-        val items: List<RedPacketItem> = load(context)
-        val index: Int = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(INDEX, 0)
-        return if (index >= 0 && index < items.size) items.get(index) else null
-    }
-
-    fun selectTitle(context: Context, title: String?): RedPacketItem? {
-        if (title == null || title!!.isBlank()) return null
-        val items: List<RedPacketItem> = load(context)
-        for (i: Int in items.indices) {
-            val item: RedPacketItem = items.get(i)
-            if (title != item.title) continue
-            context
-                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit()
-                .putInt(INDEX, i)
-                .apply()
-            return item
+        val items: List<RedPacketItem>
+        val index: Int
+        synchronized(saveLock) {
+            val cached = memoryItems
+            if (cached != null) {
+                items = cached
+                index = memoryIndex
+            } else {
+                items = load(context)
+                index = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(INDEX, 0)
+            }
         }
-        return null
+        return if (index >= 0 && index < items.size) items[index] else null
     }
 
+    /** Read-only metadata lookup. A media callback never moves the saved cursor. */
     fun findTitle(context: Context, title: String?): RedPacketItem? {
-        if (title == null || title!!.isBlank()) return null
-        for (item: RedPacketItem in load(context)) {
-            if (title == item.title) return item
+        val items = load(context)
+        return items.getOrNull(ListeningPolicy.titleIndex(items, title))
+    }
+
+    // Only retain one immutable parse per preference. Re-reading a new JSON string invalidates it.
+    private class Parsed {
+        private var json: String? = null
+        private var values: List<RedPacketItem> = emptyList()
+        @Synchronized fun peek(raw: String): List<RedPacketItem>? =
+            if (json === raw || json == raw) values else null
+        @Synchronized fun seed(raw: String, parsed: List<RedPacketItem>) {
+            json = raw
+            values = parsed
         }
-        return null
+        @Synchronized fun read(raw: String): List<RedPacketItem> {
+            if (json !== raw && json != raw) {
+                values = decode(raw)
+                json = raw
+            }
+            return values
+        }
+    }
+    private val saved = Parsed()
+    private val rights = Parsed()
+
+    fun peekScannedItems(raw: String): List<RedPacketItem>? {
+        if (raw.isEmpty() || raw == "[]") return emptyList()
+        return rights.peek(raw)
     }
 
-    fun advanceAndOpen(context: Context): Boolean {
-        val item: RedPacketItem? = advance(context)
-        return item != null && open(context, item)
+    fun readScannedItems(raw: String): List<RedPacketItem> {
+        if (raw.isEmpty() || raw == "[]") return emptyList()
+        return rights.read(raw)
     }
 
-    fun advance(context: Context): RedPacketItem? {
-        val items: List<RedPacketItem> = load(context)
-        val next: Int =
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(INDEX, 0) + 1
-        if (next >= items.size) return null
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putInt(INDEX, next).apply()
-        return items.get(next)
+    fun seedScannedItems(raw: String, items: List<RedPacketItem>) {
+        rights.seed(raw, items.toList())
     }
 
-    fun hasNext(context: Context): Boolean {
-        val items: List<RedPacketItem> = load(context)
-        val index: Int = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(INDEX, 0)
-        return index >= 0 && index + 1 < items.size
+    fun loadScannedItemsAsync(raw: String, onLoaded: (List<RedPacketItem>) -> Unit) {
+        val cached = peekScannedItems(raw)
+        if (cached != null) {
+            onLoaded(cached)
+            return
+        }
+        ioExecutor.execute {
+            val parsed = readScannedItems(raw)
+            onLoaded(parsed)
+        }
     }
 
-    fun retreat(context: Context): RedPacketItem? {
-        val items: List<RedPacketItem> = load(context)
-        val previous: Int =
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(INDEX, 0) - 1
-        if (previous < 0 || previous >= items.size) return null
-        context
-            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putInt(INDEX, previous)
-            .apply()
-        return items.get(previous)
+    fun snapshot(context: Context): List<RedPacketItem> {
+        val items = load(context)
+        val probe = context.getSharedPreferences("page_probe", Context.MODE_PRIVATE)
+        if (!probe.getBoolean("rights_verified", false)) return items
+        val latest = rights.read(probe.getString("scan_items", "[]").orEmpty())
+        return ListeningPolicy.reconcile(items, latest, probe.getString("request_key", "").orEmpty())
+    }
+
+    fun eligible(context: Context, item: RedPacketItem): Boolean {
+        val probe = context.getSharedPreferences("page_probe", Context.MODE_PRIVATE)
+        return !probe.getBoolean("rights_verified", false) ||
+            ListeningPolicy.index(rights.read(probe.getString("scan_items", "[]").orEmpty()),
+                QueuePolicy.stableKey(item)) >= 0
     }
 
     fun retainValidAndSelectAdjacent(
@@ -93,6 +134,8 @@ object QueueStore {
         direction: Int,
     ): RedPacketItem? {
         val original: List<RedPacketItem> = load(context)
+        if (ListeningPolicy.titleIndex(original, rejectedTitle) < 0 ||
+            original.distinctBy { it.title }.size != original.size) return null
         val selection: QueueSelection =
             selectAfterReject(original, validTitles, rejectedTitle, direction)
         save(context, selection.retained, selection.selectedIndex)
@@ -148,30 +191,15 @@ object QueueStore {
         val selectedIndex: Int,
     )
 
-    fun open(context: Context, item: RedPacketItem?): Boolean {
-        if (item == null) return false
-        if (
-            (item!!.audioId != null &&
-                !item!!.audioId.isBlank() &&
-                OfficialPlayerControl.open(context, item!!.audioId))
-        )
-            return true
-        if (item!!.deepLink == null || item!!.deepLink.isBlank()) return false
-        try {
-            val intent: Intent = Intent(Intent.ACTION_VIEW, Uri.parse(item!!.deepLink))
-            intent.setPackage("com.luojilab.player")
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(intent)
-            return true
-        } catch (ignored: Exception) {
-            return false
+    fun load(context: Context): List<RedPacketItem> {
+        synchronized(saveLock) {
+            memoryItems?.let { return it }
         }
+        return saved.read(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(ITEMS, "[]").orEmpty())
     }
 
-    private fun load(context: Context): List<RedPacketItem> {
+    fun decode(json: String): List<RedPacketItem> {
         val result: ArrayList<RedPacketItem> = ArrayList<RedPacketItem>()
-        val json: String =
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(ITEMS, "[]") ?: "[]"
         try {
             val array: JSONArray = JSONArray(json)
             for (i: Int in 0 until array.length()) {

@@ -1113,8 +1113,12 @@ class DedaoAccessibilityService : AccessibilityService() {
         handler.postDelayed(Runnable({ this.verifyDetailAndPlay() }), 60)
     }
 
+    private var legacyAttempt: String? = null
     private fun beginScan() {
-        if (scanning) return
+        val prefs = getSharedPreferences("page_probe", MODE_PRIVATE)
+        if (scanning || !prefs.getBoolean("scan_requested", false) ||
+            prefs.getString("scan_source", "") == "bridge_pending") return
+        legacyAttempt = prefs.getString("scan_attempt_id", null)
         scanning = true
         scanSteps = 0
         scanWaitSteps = 0
@@ -1526,7 +1530,8 @@ class DedaoAccessibilityService : AccessibilityService() {
             .putBoolean("scan_requested", true)
             .putBoolean("scan_return_to_app", true)
             .putLong("scan_started_at", System.currentTimeMillis())
-            .putString("scan_attempt_id", "expired-refresh")
+            .putString("scan_source", "accessibility_fallback")
+            .putString("scan_attempt_id", "expired-" + System.nanoTime())
             .putString("scan_rejected_title", title)
             .putInt("scan_resume_direction", sequenceDirection)
             .putString("scan_status", "内容已过期，正在更新有效队列…")
@@ -1599,6 +1604,12 @@ class DedaoAccessibilityService : AccessibilityService() {
     }
 
     private fun scanPage() {
+        val prefs = getSharedPreferences("page_probe", MODE_PRIVATE)
+        if (!scanning || !prefs.getBoolean("scan_requested", false) ||
+            prefs.getString("scan_attempt_id", null) != legacyAttempt) {
+            scanning = false
+            return
+        }
         val root: AccessibilityNodeInfo? = getRootInActiveWindow()
         if (
             (root == null ||
@@ -1781,27 +1792,31 @@ class DedaoAccessibilityService : AccessibilityService() {
     }
 
     private fun saveScanProgress(status: String) {
-        val array: JSONArray = JSONArray()
-        for (entry: Map.Entry<String, RedPacketItem> in scannedItems.entries) {
-            array.put(entry.value.toJson())
-        }
-        getSharedPreferences("page_probe", Context.MODE_PRIVATE)
-            .edit()
-            .putString("scan_items", array.toString())
-            .putInt("scan_count", scannedItems.size)
-            .putInt("scan_expired_skipped", skippedExpiredItems)
-            .putString("scan_status", status)
-            .apply()
+        getSharedPreferences("page_probe", MODE_PRIVATE).edit().putString("scan_status", status).apply()
     }
 
     private fun finishScan(status: String) {
-        saveScanProgress(status)
-        val probe: SharedPreferences = getSharedPreferences("page_probe", Context.MODE_PRIVATE)
+        val probe = getSharedPreferences("page_probe", MODE_PRIVATE)
+        if (scannedItems.isEmpty()) {
+            abortScanPreservingCache("兼容扫描未确认有效内容")
+            return
+        }
+        // A page scan has neither grant dates nor audio IDs. Never replace an authenticated snapshot.
+        if (!probe.getBoolean("rights_verified", false) &&
+            QueueStore.decode(probe.getString("scan_items", "[]").orEmpty()).none { it.audioId.isNotEmpty() }) {
+            probe.edit().putString("scan_items", JSONArray(scannedItems.values.map { it.toJson() }).toString())
+                .putInt("scan_count", scannedItems.size).apply()
+        }
+        probe.edit().putString("scan_source", "bridge_partial")
+            .putString("scan_status", "兼容扫描完成，日期待确认").apply()
         val returnToApp: Boolean = probe.getBoolean("scan_return_to_app", false)
         val rejectedTitle: String? = probe.getString("scan_rejected_title", "")
         val resumeDirection: Int = probe.getInt("scan_resume_direction", 0)
         var resumeItem: RedPacketItem? = null
-        if (rejectedTitle != null && !rejectedTitle!!.isBlank()) {
+        if (!rejectedTitle.isNullOrBlank() &&
+            ListeningPolicy.titleIndex(QueueStore.load(this), rejectedTitle) >= 0 &&
+            QueueStore.load(this).all { it.audioId.isBlank() } &&
+            scannedItems.values.distinctBy { it.title }.size == scannedItems.size) {
             val validTitles: LinkedHashSet<String> = LinkedHashSet<String>()
             for (item: RedPacketItem in scannedItems.values) validTitles.add(item.title)
             resumeItem =
@@ -1823,7 +1838,8 @@ class DedaoAccessibilityService : AccessibilityService() {
         scanning = false
         if (resumeItem != null && resumeDirection != 0) {
             Toast.makeText(this, "已跳过过期内容", Toast.LENGTH_SHORT).show()
-            requestPlayTitle(this, resumeItem!!.title, resumeDirection)
+            PlaybackRequest(this).begin(resumeItem, currentDedaoTitle())
+            requestPlayTitle(this, resumeItem.title, resumeDirection)
             schedulePendingPlay(120)
             return
         }
@@ -1843,6 +1859,7 @@ class DedaoAccessibilityService : AccessibilityService() {
             .remove("scan_rejected_title")
             .remove("scan_resume_direction")
             .putString("scan_status", status)
+            .putString("scan_source", "bridge_failed").putLong("scan_finished_at", System.currentTimeMillis())
             .apply()
         scanning = false
         if (returnToApp) handler.postDelayed(Runnable({ this.returnToCompanion() }), 120)

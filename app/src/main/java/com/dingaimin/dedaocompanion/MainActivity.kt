@@ -16,6 +16,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.media.MediaMetadata
@@ -36,13 +37,10 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewConfiguration
-import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.Window
 import android.view.WindowManager
-import android.widget.ArrayAdapter
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
@@ -50,7 +48,6 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.PopupMenu
 import android.widget.ScrollView
-import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.recyclerview.widget.ItemTouchHelper
@@ -62,6 +59,9 @@ import java.util.ArrayList
 import java.util.LinkedHashSet
 import java.util.Locale
 import java.util.UUID
+import java.time.LocalDate
+import java.time.Instant
+import java.time.ZoneId
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -69,27 +69,63 @@ class MainActivity : Activity() {
 
     private val allItems: ArrayList<RedPacketItem> = ArrayList<RedPacketItem>()
     private val displayedItems: ArrayList<RedPacketItem> = ArrayList<RedPacketItem>()
-    private val episodeRows: ArrayList<View> = ArrayList<View>()
+    private val request by lazy { PlaybackRequest(this) }
+    private var playOrder = emptyList<RedPacketItem>()
+    private var resumeAfterBinding = false
+    private var confirmedDate: LocalDate? = null
+    private var renderedDay = LocalDate.now()
+    private var partialKeys = emptySet<String>()
+    private var lastRenderedKey = ""
+    private var lastNotifiedScanAt = 0L
+    private var syncNotice = ""
+    private var currentSortOrder: Int = SortAndFilterPolicy.SORT_URGENT
+    private var selectedCourse: String = SortAndFilterPolicy.ALL_COURSES
+    private var hideCompleted: Boolean = false
+    private var hideIgnored: Boolean = false
+    private var urgentOnly: Boolean = false
+    private var latestUrgentCount: Int = 0
+    private var pinnedCourses: List<String> = emptyList()
+    private var latestCourseSnapshot: SortAndFilterPolicy.CourseFilterSnapshot =
+        SortAndFilterPolicy.CourseFilterSnapshot(0, 0, emptyList())
     private val handler: Handler = Handler(Looper.getMainLooper())
     private var revealedItem: SwipeRevealLayout? = null
     private var dismissRevealTap = false
     private var revealDownX = 0f
     private var revealDownY = 0f
     private var ignoreFeedback: LinearLayout? = null
-    private val hideIgnoreFeedback = Runnable { ignoreFeedback?.visibility = View.GONE }
+    private var dismissUndoSnapshot: DismissUndoSnapshot? = null
+    private val hideIgnoreFeedback = Runnable {
+        ignoreFeedback?.visibility = View.GONE
+        dismissUndoSnapshot = null
+    }
 
-    private var syncStatus: TextView? = null
-    private var syncBanner: LinearLayout? = null
+    private data class DismissUndoSnapshot(
+        val item: RedPacketItem,
+        val previousQueue: List<RedPacketItem>,
+        val previousIndex: Int,
+        val wasPlaying: Boolean,
+        val wasActiveQueue: Boolean,
+        val previousEvictedTitle: String,
+        val touchedPlayer: Boolean,
+    )
+
     private var permissionCard: LinearLayout? = null
     private var nowPlayingCard: LinearLayout? = null
     private var list: LinearLayout? = null
-    private var sortOrder: Spinner? = null
-    private var courseFilter: Spinner? = null
-    private var hideCompletedFilter: CheckBox? = null
-    private var hideIgnoredFilter: CheckBox? = null
+    private var sortCapsule: LinearLayout? = null
+    private var sortCapsuleText: TextView? = null
+    private var courseCapsule: LinearLayout? = null
+    private var courseCapsuleText: TextView? = null
+    private var courseCapsuleCount: TextView? = null
+    private var courseCapsuleArrow: TextView? = null
+    private var summaryLabel: TextView? = null
+    private var urgentOnlyChip: TextView? = null
+    private var syncNoticeBanner: TextView? = null
+    private var hideCompletedChip: TextView? = null
+    private var hideIgnoredChip: TextView? = null
     private var primaryAction: Button? = null
     private var refreshAction: Button? = null
-    private var diagnosticAction: Button? = null
+    private var skipDismissAction: ImageButton? = null
     private var playPauseAction: ImageButton? = null
     private var previousAction: ImageButton? = null
     private var nextAction: ImageButton? = null
@@ -111,22 +147,10 @@ class MainActivity : Activity() {
     private var directSkipGeneration: Int = 0
     private var directOpenForegroundGeneration: Int = 0
     private var monitorWaitGeneration: Int = 0
-
-    private val queueSync: Runnable = Runnable {
-        if (displayedItems.isEmpty() || allDisplayedItemsHaveAudioIds() || !isAccessibilityEnabled)
-            return@Runnable
-        val probe: android.content.SharedPreferences =
-            getSharedPreferences("page_probe", Context.MODE_PRIVATE)
-        if (
-            (probe.getBoolean("scan_requested", false) ||
-                probe.getBoolean("official_sync_active", false))
-        )
-            return@Runnable
-        val desired: String = displayedFingerprint()
-        if (desired == probe.getString("official_queue_fingerprint", "")) return@Runnable
-        if (desired == probe.getString("official_queue_failed_fingerprint", "")) return@Runnable
-        DedaoAccessibilityService.syncOfficialQueue(this, ArrayList<RedPacketItem>(displayedItems))
-    }
+    private var scanLoadGeneration: Int = 0
+    private var evictedPreviewTitle: String = ""
+    private var cachedCustomOrderRaw: String? = null
+    private var cachedCustomOrder: List<String> = emptyList()
 
     private val scanPoll: Runnable =
         object : Runnable {
@@ -138,8 +162,7 @@ class MainActivity : Activity() {
                         refreshCachedResults()
                         return
                     }
-                    val progress: String? = probe.getString("scan_status", "正在同步有效红包…")
-                    syncStatus!!.setText(if (progress == null) "正在同步有效红包…" else progress)
+                    retryColdStartBridgeIfNeeded(probe)
                     handler.postDelayed(this, 600)
                 } else {
                     refreshCachedResults()
@@ -152,6 +175,10 @@ class MainActivity : Activity() {
             public override fun run() {
                 if (!resumed) return
                 updateNowPlaying()
+                val error = getSharedPreferences("page_probe", MODE_PRIVATE).getString("guard_error", "").orEmpty()
+                if (error.isNotEmpty() || request.retry.isNotEmpty()) {
+                    nowPlayingState?.text = error.ifEmpty { request.retry }
+                }
                 handler.postDelayed(this, 1000)
             }
         }
@@ -193,7 +220,7 @@ class MainActivity : Activity() {
         super.onCreate(state)
         visibleActivity = WeakReference<MainActivity>(this)
         setContentView(buildUi())
-        refreshCachedResults()
+        refreshCachedResults(syncLoad = getIntent()?.getStringExtra("action") == "play")
         handleIntent(getIntent())
     }
 
@@ -214,27 +241,30 @@ class MainActivity : Activity() {
             .putLong("last_external_action_at", System.currentTimeMillis())
             .apply()
         if (bridgeReturn) {
-            BridgeKeepAliveService.stop(this)
-            overridePendingTransition(0, 0)
             val result: String? = data!!.getLastPathSegment()
             val probe: android.content.SharedPreferences =
                 getSharedPreferences("page_probe", Context.MODE_PRIVATE)
             if (probe.getBoolean("scan_requested", false)) {
-                failPendingScan("确认页已返回，但没有收到完整结果")
+                if (ListeningPolicy.shouldResetPendingScanOnBridgeReturn(true, result)) {
+                    failPendingScan("确认页已返回，同步未完成，请点击刷新重试")
+                } else {
+                    // A delayed return from an older page cannot invalidate a newer bridge request.
+                    refreshCachedResults()
+                    return
+                }
             }
+            BridgeKeepAliveService.stop(this)
+            overridePendingTransition(0, 0)
             if (resumed) BridgeReturn.onResumed(this)
             refreshCachedResults()
-            if ("failed" == result && isAccessibilityEnabled) {
-                syncStatus!!.setText("接口确认未完成，正在使用兼容模式…")
+            if ("failed" == result && isAccessibilityEnabled && allItems.isEmpty() &&
+                !probe.getBoolean("rights_verified", false)) {
                 handler.postDelayed(Runnable({ this.requestLegacyPageScan() }), 280L)
             }
         } else if ("scan" == action) requestPageScan()
         else if ("play" == action) playTitle(intent!!.getStringExtra("title"))
         else if ("continuous" == action) {
             handler.postDelayed(Runnable({ this.startContinuousPlayback() }), 180)
-        } else if ("test_click" == action) {
-            val control: String? = intent!!.getStringExtra("control")
-            handler.postDelayed({ performControlTest(control) }, 180)
         } else if ("scan_complete" == action || "now_playing" == action) {
             refreshCachedResults()
             markCompanionVisible()
@@ -251,99 +281,6 @@ class MainActivity : Activity() {
             .edit()
             .putLong("play_timing_companion_visible", SystemClock.elapsedRealtime() - startedAt)
             .putString("play_timing_last_stage", "companion_visible")
-            .apply()
-    }
-
-    private fun performControlTest(control: String?) {
-        if (control == null) return
-        var submitted: Boolean = true
-        when (control) {
-            "refresh" -> refreshAction!!.performClick()
-            "previous" -> previousAction!!.performClick()
-            "play_pause" -> playPauseAction!!.performClick()
-            "next" -> nextAction!!.performClick()
-            "continuous" -> primaryAction!!.performClick()
-            "queue" -> showPlaybackQueue(false)
-            "queue_manage" -> showPlaybackQueue(true)
-            "first_row" -> submitted = !episodeRows.isEmpty() && episodeRows.get(0).performClick()
-            "sort_oldest" -> sortOrder!!.setSelection(1)
-            "sort_newest" -> sortOrder!!.setSelection(0)
-            "course_first" -> {
-                submitted = courseFilter!!.getCount() > 1
-                if (submitted) courseFilter!!.setSelection(1)
-            }
-            "course_all" -> courseFilter!!.setSelection(0)
-            "hide_completed_on" -> {
-                submitted = hideCompletedFilter != null
-                if (submitted) hideCompletedFilter!!.setChecked(true)
-            }
-            "hide_completed_off" -> {
-                submitted = hideCompletedFilter != null
-                if (submitted) hideCompletedFilter!!.setChecked(false)
-            }
-            "hide_ignored_on" -> hideIgnoredFilter!!.setChecked(true)
-            "hide_ignored_off" -> hideIgnoredFilter!!.setChecked(false)
-            "ignore_first" -> {
-                submitted = displayedItems.isNotEmpty()
-                if (submitted) setItemIgnored(displayedItems.first(), true)
-            }
-            "unignore_first" -> {
-                submitted = displayedItems.isNotEmpty()
-                if (submitted) setItemIgnored(displayedItems.first(), false)
-            }
-            "rapid_toggle" -> {
-                playPauseAction!!.performClick()
-                handler.postDelayed(Runnable({ playPauseAction!!.performClick() }), 120)
-                handler.postDelayed(Runnable({ playPauseAction!!.performClick() }), 240)
-            }
-            "direct_play" ->
-                submitted = OfficialPlayerControl.send(this, OfficialPlayerControl.PLAY)
-            "direct_pause" ->
-                submitted = OfficialPlayerControl.send(this, OfficialPlayerControl.PAUSE)
-            "direct_play_delayed" ->
-                handler.postDelayed(
-                    { OfficialPlayerControl.send(this, OfficialPlayerControl.PLAY) },
-                    1_500L,
-                )
-            "direct_pause_delayed" ->
-                handler.postDelayed(
-                    { OfficialPlayerControl.send(this, OfficialPlayerControl.PAUSE) },
-                    1_500L,
-                )
-            "seek_near_end",
-            "seek_last_three_minutes" -> {
-                val controller: MediaController? = dedaoController()
-                val metadata: MediaMetadata? =
-                    if (controller == null) null else controller!!.getMetadata()
-                val duration: Long =
-                    if (metadata == null) 0L
-                    else metadata!!.getLong(MediaMetadata.METADATA_KEY_DURATION)
-                submitted = controller != null && duration > 8_000L
-                if (submitted) {
-                    controller!!
-                        .getTransportControls()
-                        .seekTo(
-                            Math.max(
-                                0L,
-                                duration -
-                                    (if ("seek_last_three_minutes" == control) 180_000L else 7_000L),
-                            )
-                        )
-                    controller!!.getTransportControls().play()
-                }
-            }
-            "direct_skip_0" -> submitted = OfficialPlayerControl.skip(this, 0)
-            "direct_skip_1" -> submitted = OfficialPlayerControl.skip(this, 1)
-            "queue_probe" -> submitted = DedaoAccessibilityService.probeOfficialQueue(this)
-            "queue_reorder" ->
-                submitted = DedaoAccessibilityService.reorderOfficialQueueForProbe(this)
-            else -> submitted = false
-        }
-        getSharedPreferences("page_probe", Context.MODE_PRIVATE)
-            .edit()
-            .putString("ui_test_last", control)
-            .putBoolean("ui_test_submitted", submitted)
-            .putLong("ui_test_at", System.currentTimeMillis())
             .apply()
     }
 
@@ -374,32 +311,6 @@ class MainActivity : Activity() {
         header.addView(playbackSettings, LinearLayout.LayoutParams(dp(48), dp(40)))
         root.addView(header, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)))
 
-        permissionCard = card()
-        permissionCard!!.setOrientation(LinearLayout.VERTICAL)
-        val permissionParams: LinearLayout.LayoutParams = cardParams()
-        permissionParams.setMargins(dp(18), 0, dp(18), dp(8))
-        root.addView(permissionCard, permissionParams)
-
-        syncBanner = LinearLayout(this)
-        syncBanner!!.setGravity(Gravity.CENTER_VERTICAL)
-        syncBanner!!.setPadding(dp(12), 0, dp(12), 0)
-        syncBanner!!.setBackground(roundRect(SOFT_ORANGE, 10))
-        syncStatus = text("正在同步有效内容…", 12, MUTED, Typeface.NORMAL)
-        syncBanner!!.addView(
-            syncStatus,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
-        )
-        diagnosticAction = compactButton("复制诊断", { v -> copyDiagnostics() }, false)
-        diagnosticAction!!.setTextColor(ORANGE)
-        diagnosticAction!!.setBackgroundTintList(ColorStateList.valueOf(Color.TRANSPARENT))
-        diagnosticAction!!.setVisibility(View.GONE)
-        syncBanner!!.addView(diagnosticAction, LinearLayout.LayoutParams(dp(82), dp(34)))
-        val syncParams: LinearLayout.LayoutParams =
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42))
-        syncParams.setMargins(dp(14), dp(6), dp(14), dp(6))
-        root.addView(syncBanner, syncParams)
-        syncBanner!!.setVisibility(View.GONE)
-
         nowPlayingCard = buildCompactPlayer()
         val playerParams: LinearLayout.LayoutParams =
             LinearLayout.LayoutParams(
@@ -409,110 +320,192 @@ class MainActivity : Activity() {
         playerParams.setMargins(dp(14), dp(6), dp(14), dp(6))
         root.addView(nowPlayingCard, playerParams)
 
+        permissionCard = card()
+        permissionCard!!.setOrientation(LinearLayout.VERTICAL)
+        val permissionParams: LinearLayout.LayoutParams = cardParams()
+        permissionParams.setMargins(dp(18), 0, dp(18), dp(8))
+        root.addView(permissionCard, permissionParams)
+
+        val uiPrefs = getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
+        currentSortOrder = loadAndMigrateSortOrder()
+        selectedCourse =
+            uiPrefs.getString("course_filter", SortAndFilterPolicy.ALL_COURSES)
+                ?.takeUnless { it.isBlank() }
+                ?: SortAndFilterPolicy.ALL_COURSES
+        hideCompleted = uiPrefs.getBoolean("hide_completed", false)
+        hideIgnored = uiPrefs.getBoolean("hide_ignored", false)
+        pinnedCourses = loadPinnedCourses()
+
         val pickers: LinearLayout = LinearLayout(this)
         pickers.setOrientation(LinearLayout.HORIZONTAL)
         pickers.setGravity(Gravity.CENTER_VERTICAL)
-        pickers.setPadding(dp(14), 0, dp(14), dp(6))
-        sortOrder = spinner(arrayOf<String>("最新领取优先", "最早领取优先", "自定义顺序"))
-        courseFilter = spinner(arrayOf<String>("全部课程"))
-        sortOrder!!.setSelection(
-            getSharedPreferences("ui_preferences", Context.MODE_PRIVATE).getInt("sort_order", 0)
+        pickers.setPadding(dp(14), dp(2), dp(14), dp(6))
+
+        sortCapsule = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), 0, dp(10), 0)
+            background = capsuleRipple(Color.WHITE, LINE, 11)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { showSortPickerDialog() }
+        }
+        sortCapsuleText = text(SortAndFilterPolicy.sortOption(currentSortOrder).title, 13, INK, Typeface.NORMAL).apply {
+            typeface = MEDIUM_TYPEFACE
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val sortArrow = text("▾", 12, MUTED, Typeface.NORMAL).apply {
+            includeFontPadding = false
+            setPadding(dp(4), 0, 0, 0)
+        }
+        sortCapsule!!.addView(
+            sortCapsuleText,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
         )
-        val sortLabel: TextView = text("排序", 13, MUTED, Typeface.NORMAL)
-        sortLabel.setGravity(Gravity.CENTER_VERTICAL)
-        pickers.addView(sortLabel, LinearLayout.LayoutParams(dp(38), dp(42)))
-        pickers.addView(sortOrder, LinearLayout.LayoutParams(0, dp(42), 1f))
-        val secondPicker: LinearLayout.LayoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
+        sortCapsule!!.addView(
+            sortArrow,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        pickers.addView(sortCapsule, LinearLayout.LayoutParams(0, dp(38), 0.40f))
+
+        courseCapsule = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), 0, dp(10), 0)
+            background = capsuleRipple(Color.WHITE, LINE, 11)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { showCoursePickerDialog() }
+        }
+        courseCapsuleText = text(selectedCourse, 13, INK, Typeface.NORMAL).apply {
+            typeface = MEDIUM_TYPEFACE
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        courseCapsuleCount = text("0 讲", 11, MUTED, Typeface.BOLD).apply {
+            setSingleLine(true)
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+            background = roundRect(BADGE_GRAY_BG, 8)
+        }
+        courseCapsuleArrow = text("▾", 12, MUTED, Typeface.NORMAL).apply {
+            includeFontPadding = false
+        }
+        courseCapsule!!.addView(
+            courseCapsuleText,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        val countBadgeParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { marginStart = dp(6) }
+        courseCapsule!!.addView(courseCapsuleCount, countBadgeParams)
+        val courseArrowParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { marginStart = dp(5) }
+        courseCapsule!!.addView(courseCapsuleArrow, courseArrowParams)
+
+        val secondPicker: LinearLayout.LayoutParams = LinearLayout.LayoutParams(0, dp(38), 0.60f)
         secondPicker.setMargins(dp(8), 0, 0, 0)
-        pickers.addView(courseFilter, secondPicker)
+        pickers.addView(courseCapsule, secondPicker)
         root.addView(
             pickers,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
         )
 
-        val listener: android.widget.AdapterView.OnItemSelectedListener =
-            object : android.widget.AdapterView.OnItemSelectedListener {
-                public override fun onItemSelected(
-                    parent: android.widget.AdapterView<*>,
-                    view: View,
-                    position: Int,
-                    id: Long,
-                ) {
-                    val edit: android.content.SharedPreferences.Editor =
-                        getSharedPreferences("ui_preferences", Context.MODE_PRIVATE).edit()
-                    if (parent === sortOrder) edit.putInt("sort_order", position)
-                    if (parent === courseFilter && courseFilter!!.getSelectedItem() != null) {
-                        edit.putString(
-                            "course_filter",
-                            (courseFilter!!.getSelectedItem()).toString(),
-                        )
-                    }
-                    edit.apply()
-                    applyFilters()
-                }
+        val statusFilterRow: LinearLayout = LinearLayout(this)
+        statusFilterRow.setOrientation(LinearLayout.HORIZONTAL)
+        statusFilterRow.setGravity(Gravity.CENTER_VERTICAL)
+        statusFilterRow.setPadding(dp(14), 0, dp(14), dp(6))
 
-                public override fun onNothingSelected(parent: android.widget.AdapterView<*>) {}
+        summaryLabel = text("0 讲", 12, SUMMARY_INK, Typeface.NORMAL).apply {
+            textSize = 12f
+            typeface = MEDIUM_TYPEFACE
+            setSingleLine(true)
+            includeFontPadding = false
+        }
+        statusFilterRow.addView(
+            summaryLabel,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+
+        urgentOnlyChip = TextView(this).apply {
+            textSize = 11.5f
+            gravity = Gravity.CENTER
+            setSingleLine(true)
+            includeFontPadding = false
+            setPadding(dp(8), 0, dp(8), 0)
+            isClickable = true
+            isFocusable = true
+            visibility = View.GONE
+            setOnClickListener {
+                urgentOnly = !urgentOnly
+                applyFilters()
             }
-        sortOrder!!.setOnItemSelectedListener(listener)
-        courseFilter!!.setOnItemSelectedListener(listener)
+        }
+        val urgentChipParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            dp(28),
+        ).apply { marginStart = dp(6) }
+        statusFilterRow.addView(urgentOnlyChip, urgentChipParams)
 
-        hideCompletedFilter = CheckBox(this)
-        hideCompletedFilter!!.setText("隐藏已学完")
-        hideCompletedFilter!!.setTextSize(13f)
-        hideCompletedFilter!!.setTextColor(INK)
-        hideCompletedFilter!!.setButtonTintList(ColorStateList.valueOf(ORANGE))
-        hideCompletedFilter!!.setGravity(Gravity.CENTER_VERTICAL)
-        hideCompletedFilter!!.setPadding(dp(10), 0, dp(14), 0)
-        hideCompletedFilter!!.setChecked(
-            getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
-                .getBoolean("hide_completed", false)
-        )
-        hideCompletedFilter!!.setOnCheckedChangeListener({ button, checked ->
+        statusFilterRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+
+        hideCompletedChip = buildFilterChip("隐藏已学") {
+            hideCompleted = !hideCompleted
             getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
                 .edit()
-                .putBoolean("hide_completed", checked)
+                .putBoolean("hide_completed", hideCompleted)
                 .apply()
             applyFilters()
-        })
-        val completedRow: LinearLayout = LinearLayout(this)
-        completedRow.setGravity(Gravity.END or Gravity.CENTER_VERTICAL)
-        completedRow.addView(
-            hideCompletedFilter,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)),
+        }
+        statusFilterRow.addView(
+            hideCompletedChip,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)),
         )
-        hideIgnoredFilter = CheckBox(this)
-        hideIgnoredFilter!!.setText("隐藏已忽略")
-        hideIgnoredFilter!!.setTextSize(13f)
-        hideIgnoredFilter!!.setTextColor(INK)
-        hideIgnoredFilter!!.setButtonTintList(ColorStateList.valueOf(ORANGE))
-        hideIgnoredFilter!!.setGravity(Gravity.CENTER_VERTICAL)
-        hideIgnoredFilter!!.setPadding(dp(4), 0, dp(14), 0)
-        hideIgnoredFilter!!.setChecked(
-            getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
-                .getBoolean("hide_ignored", false)
-        )
-        hideIgnoredFilter!!.setOnCheckedChangeListener({ _, checked ->
+
+        hideIgnoredChip = buildFilterChip("隐藏不听") {
+            hideIgnored = !hideIgnored
             getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
                 .edit()
-                .putBoolean("hide_ignored", checked)
+                .putBoolean("hide_ignored", hideIgnored)
                 .apply()
             applyFilters()
-        })
-        completedRow.addView(
-            hideIgnoredFilter,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)),
-        )
+        }
+        val ignoredChipParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply {
+            marginStart = dp(5)
+        }
+        statusFilterRow.addView(hideIgnoredChip, ignoredChipParams)
+
         root.addView(
-            completedRow,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34)),
+            statusFilterRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
         )
 
+        syncNoticeBanner = text("", 11, MUTED, Typeface.NORMAL).apply {
+            textSize = 11.5f
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(14), 0, dp(14), dp(4))
+            visibility = View.GONE
+        }
+        root.addView(
+            syncNoticeBanner,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+        updateFilterControls()
+
+        val listHost: FrameLayout = FrameLayout(this)
         val scroll: ScrollView = ScrollView(this)
         scroll.setBackgroundColor(PAGE)
         scroll.setClipToPadding(false)
         list = LinearLayout(this)
         list!!.setOrientation(LinearLayout.VERTICAL)
-        list!!.setPadding(0, 0, 0, dp(14))
+        list!!.setPadding(0, dp(2), 0, dp(14))
         scroll.addView(
             list,
             FrameLayout.LayoutParams(
@@ -520,23 +513,37 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ),
         )
-        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        listHost.addView(
+            scroll,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
 
         ignoreFeedback = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), 0, dp(4), 0)
-            background = roundRect(SOFT_ORANGE, 10)
+            setPadding(dp(14), dp(6), dp(6), dp(6))
+            background = roundRect(UNDO_BAR_DARK_BG, 12)
+            elevation = dp(6).toFloat()
             visibility = View.GONE
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        val feedbackParams = matchWrap()
-        feedbackParams.setMargins(dp(14), dp(4), dp(14), 0)
-        root.addView(ignoreFeedback, feedbackParams)
+        val feedbackParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+        ).apply {
+            setMargins(dp(14), 0, dp(14), dp(8))
+        }
+        listHost.addView(ignoreFeedback, feedbackParams)
+        root.addView(listHost, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        primaryAction = compactButton("连续播放  ·  2 条", { v -> startContinuousPlayback() }, true)
-        primaryAction!!.setTextSize(14f)
-        primaryAction!!.setBackground(roundRect(ORANGE, 13))
-        val primaryParams: LinearLayout.LayoutParams =
+        primaryAction = compactButton("从头连续播放", { startContinuousPlayback(false) }, true)
+        primaryAction!!.textSize = 14f
+        primaryAction!!.background = roundRect(ORANGE, 13)
+        val primaryParams =
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
         primaryParams.setMargins(dp(14), dp(6), dp(14), dp(8))
         root.addView(primaryAction, primaryParams)
@@ -593,6 +600,15 @@ class MainActivity : Activity() {
         )
 
         val transport: FrameLayout = FrameLayout(this)
+        skipDismissAction =
+            mediaButton("不听这讲并切下一条", MediaIcon.Kind.SKIP_IGNORE, { dismissCurrentFromPlayer() }, false)
+                .apply {
+                    setImageDrawable(MediaIcon(MediaIcon.Kind.SKIP_IGNORE, MUTED, dp(22)))
+                }
+        transport.addView(
+            skipDismissAction,
+            FrameLayout.LayoutParams(dp(48), dp(48), Gravity.START or Gravity.CENTER_VERTICAL),
+        )
         val controls: LinearLayout = LinearLayout(this)
         controls.setGravity(Gravity.CENTER)
         previousAction = mediaButton("上一条", MediaIcon.Kind.PREVIOUS, { v -> playPrevious() }, false)
@@ -635,10 +651,8 @@ class MainActivity : Activity() {
             .remove("official_queue_failed_fingerprint")
             .putString("scan_source", "bridge_pending")
             .putString("scan_status", "正在请得到确认红包权益…")
-            .commit()
+            .apply()
         DiagnosticReport.mark(this, "scan_requested", "attempt=" + attemptId)
-        syncStatus!!.setText("正在请得到确认红包权益…")
-        syncBanner!!.setVisibility(View.VISIBLE)
         refreshAction!!.setEnabled(false)
         handler.removeCallbacks(scanPoll)
         handler.post(scanPoll)
@@ -653,12 +667,13 @@ class MainActivity : Activity() {
             overridePendingTransition(0, 0)
         } catch (error: Exception) {
             DiagnosticReport.mark(this, "open_dedao_failed", error.javaClass.getSimpleName())
-            if (isAccessibilityEnabled) requestLegacyPageScan()
+            if (isAccessibilityEnabled && allItems.isEmpty()) requestLegacyPageScan()
             else {
                 getSharedPreferences("page_probe", Context.MODE_PRIVATE)
                     .edit()
                     .putBoolean("scan_requested", false)
                     .putString("scan_source", "bridge_failed")
+                    .putLong("scan_finished_at", System.currentTimeMillis())
                     .putString("scan_status", "无法打开得到，请确认已安装最新版得到")
                     .apply()
                 refreshCachedResults()
@@ -689,7 +704,7 @@ class MainActivity : Activity() {
             intent.setPackage("com.luojilab.player")
             startActivity(intent)
         } catch (error: Exception) {
-            syncStatus!!.setText("没有找到得到 App")
+            Toast.makeText(this, "没有找到得到 App", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -705,25 +720,75 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun playTitle(title: String?, sequenceDirection: Int = 0) {
-        if (title == null || title!!.isBlank()) return
-        var item: RedPacketItem? = null
-        for (candidate: RedPacketItem in displayedItems) {
-            if (title == candidate.title) {
-                item = candidate
-                break
-            }
-        }
-        if (item != null && item!!.audioId != null && !item!!.audioId.isBlank()) {
-            playDirect(item, sequenceDirection, false)
+    private fun queue(): List<RedPacketItem> =
+        ListeningPolicy.snapshot(QueueStore.snapshot(this), playOrder, request.pinned)
+
+    private fun playTitle(title: String?) {
+        playOrder.getOrNull(ListeningPolicy.titleIndex(playOrder, title))?.let { selectItem(it, playOrder) }
+    }
+
+    private fun selectItem(item: RedPacketItem, source: List<RedPacketItem>, direction: Int = 0,
+                           continuous: Boolean = false) {
+        val index = ListeningPolicy.index(source, QueuePolicy.stableKey(item))
+        val selected = source.getOrNull(index) ?: return
+        if (!QueueStore.eligible(this, selected)) {
+            Toast.makeText(this, "该条目已失效，请重新选择", Toast.LENGTH_SHORT).show()
             return
         }
-        playTitleLegacy(title!!, sequenceDirection)
+        if (selected.audioId.isBlank() && (ListeningPolicy.titleIndex(source, selected.title) != index ||
+                ListeningPolicy.titleIndex(allItems, selected.title) < 0)) {
+            Toast.makeText(this, "同名内容无法定位，请刷新", Toast.LENGTH_SHORT).show()
+            return
+        }
+        ++toggleGeneration
+        ++monitorWaitGeneration
+        pendingContinuousStart = false
+        evictedPreviewTitle = ""
+        QueueStore.save(this, source, index)
+        if (selected.audioId.isNotBlank()) playDirect(selected, direction, continuous)
+        else playTitleLegacy(selected.title, direction)
+    }
+
+    private fun resumeAvailable(): Boolean {
+        if (request.key.isEmpty() || !request.pinned) return false
+        val items = QueueStore.load(this)
+        val item = items.getOrNull(request.confirmedIndex(items)) ?: return false
+        return QueueStore.eligible(this, item)
+    }
+
+    private fun updatePrimary() {
+        val state = ListeningPolicy.primaryButtonState(
+            busy = request.pending && !request.expired,
+            displayedCount = displayedItems.size,
+            totalCount = allItems.size,
+        )
+        primaryAction?.text = state.text
+        primaryAction?.isEnabled = state.enabled
+        primaryAction?.alpha = if (state.enabled) 1f else 0.5f
+    }
+
+    private fun resumeItem() {
+        val items = QueueStore.snapshot(this)
+        val item = items.getOrNull(request.confirmedIndex(items))
+        if (item == null || !QueueStore.eligible(this, item)) {
+            if (!request.active) PlaybackGuardService.stop(this)
+            return
+        }
+        val controller = dedaoController()
+        if (request.sameBoot && request.retry.isEmpty() && item.title == liveOfficialTitle() &&
+            ListeningPolicy.titleIndex(items, item.title) >= 0 && controller != null) {
+            val prefs = getSharedPreferences("page_probe", MODE_PRIVATE)
+            prefs.edit().putBoolean("companion_queue_active", true)
+                .putBoolean("companion_queue_suspended", false).remove("companion_resume_title")
+                .putLong("session_seen", SystemClock.elapsedRealtime()).apply()
+            if (controller.playbackState?.state != PlaybackState.STATE_PLAYING) applyPlaybackState(true)
+            DedaoSessionListener.checkSessions()
+        } else selectItem(item, items, 1, true)
     }
 
     private fun playDirect(item: RedPacketItem?, sequenceDirection: Int, continuousStart: Boolean) {
-        if (item == null || item!!.audioId == null || item!!.audioId.isBlank()) return
-        PlaybackOwnership.request(this, item.title, liveOfficialTitle())
+        if (item == null || item.audioId.isBlank()) return
+        request.begin(item, liveOfficialTitle())
         switchingToTitle = item!!.title
         switchStartedAt = SystemClock.elapsedRealtime()
         nowPlayingState!!.setText(if (continuousStart) "正在开始连续播放…" else "正在切换…")
@@ -740,16 +805,17 @@ class MainActivity : Activity() {
             .remove("pending_play_direction")
             .remove("expected_detail_title")
             .remove("expected_detail_started_at")
-            .putString("direct_open_target_title", item!!.title)
             .putBoolean("companion_queue_active", keepContinuous)
             .putBoolean("companion_queue_suspended", false)
-            .commit()
+            .apply()
         if (!OfficialPlayerControl.open(this, item!!.audioId)) {
             probe.edit().remove("direct_open_target_title").apply()
-            playTitleLegacy(item!!.title, sequenceDirection)
+            if (isAccessibilityEnabled) playTitleLegacy(item.title, sequenceDirection)
+            else request.suspendForRetry("无法打开本节，请重试")
             return
         }
         val generation: Int = ++directSkipGeneration
+        if (keepContinuous && !PlaybackGuardService.start(this)) return
         probe
             .edit()
             .putBoolean("companion_queue_active", keepContinuous)
@@ -758,95 +824,63 @@ class MainActivity : Activity() {
             .apply()
         handler.postDelayed(Runnable({ this.updateNowPlaying() }), 160L)
         handler.postDelayed(
-            { verifyDirectOpen(item, sequenceDirection, keepContinuous, generation, 0) },
+            { verifyDirectOpen(item, generation, 0) },
             100L,
         )
     }
 
     private fun verifyDirectOpen(
         item: RedPacketItem,
-        sequenceDirection: Int,
-        continuousStart: Boolean,
         generation: Int,
         attempt: Int,
     ) {
-        if (generation != directSkipGeneration) return
+        if (generation != directSkipGeneration || request.key != QueuePolicy.stableKey(item)) return
         if (PlaybackOwnership.releaseIfExternal(this, liveOfficialTitle())) return
-        if (
-            item.title == liveOfficialTitle() &&
-                dedaoController()?.playbackState?.state == PlaybackState.STATE_PLAYING
-        ) {
+        if (!request.pending) {
             switchingToTitle = ""
             setTransportEnabled(true)
-            getSharedPreferences("page_probe", Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean(
-                    "companion_queue_active",
-                    (continuousStart ||
-                        getSharedPreferences("page_probe", Context.MODE_PRIVATE)
-                            .getBoolean("companion_queue_active", false)),
-                )
-                .putBoolean("direct_open_unreliable", false)
-                .putString("direct_open_status", "已确认：" + item.title)
-                .putString("playback_monitor_status", "正在播放：" + item.title)
-                .remove("direct_open_target_title")
-                .apply()
-            resumeOfficialPlayback()
             returnToCompanionAfterOfficialFallback(generation)
-            if (
-                getSharedPreferences("page_probe", Context.MODE_PRIVATE)
-                    .getBoolean("companion_queue_active", false)
-            ) {
-                PlaybackGuardService.start(this)
-            }
             updateNowPlaying()
             return
         }
-        if (attempt < 40) {
-            if (item.title == liveOfficialTitle()) resumeOfficialPlayback()
-            if (attempt == 24 && item.title != liveOfficialTitle()) {
-                OfficialPlayerControl.open(this, item.audioId)
-            }
-            if (attempt == 12 && item.title != liveOfficialTitle())
-                openOfficialContextFor(item, generation)
-            handler.postDelayed(
-                {
-                    verifyDirectOpen(
-                        item,
-                        sequenceDirection,
-                        continuousStart,
-                        generation,
-                        attempt + 1,
-                    )
-                },
-                200L,
-            )
+        if (request.expired) {
+            returnToCompanionAfterOfficialFallback(generation)
+            request.suspendForRetry("切换超时，请重试")
             return
         }
-        getSharedPreferences("page_probe", Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean("companion_queue_active", false)
-            .putBoolean("direct_open_unreliable", true)
-            .putString("direct_open_status", "当前得到版本未确认直接点播")
-            .remove("direct_open_target_title")
-            .apply()
-        QueueStore.selectTitle(this, liveOfficialTitle())
-        returnToCompanionAfterOfficialFallback(generation)
-        if (isAccessibilityEnabled) {
-            playTitleLegacy(item.title, sequenceDirection)
-            if (continuousStart) PlaybackGuardService.start(this)
-        } else {
-            PlaybackGuardService.stop(this)
-            switchingToTitle = ""
-            setTransportEnabled(true)
-            nowPlayingState!!.setText("点播未确认")
-            Toast.makeText(this, "当前得到版本需要开启兼容模式", Toast.LENGTH_LONG).show()
-            renderPermissions()
+        val actual = liveOfficialTitle()
+        val state = dedaoController()?.playbackState
+        if (item.title == actual) {
+            val code = state?.state
+            val fresh = request.fresh(state?.lastPositionUpdateTime ?: 0L)
+            when {
+                code == PlaybackState.STATE_PLAYING && fresh -> {
+                    request.playing(state.position)
+                    switchingToTitle = ""
+                    setTransportEnabled(true)
+                    returnToCompanionAfterOfficialFallback(generation)
+                    updateNowPlaying()
+                    return
+                }
+                code == PlaybackState.STATE_ERROR && fresh -> {
+                    request.suspendForRetry("播放出错，请重试本节")
+                    return
+                }
+                ListeningPolicy.needsPlayWake(code) -> {
+                    if (request.allowPlay()) resumeOfficialPlayback()
+                }
+            }
+        } else if (attempt == 12 && resumed) openOfficialContextFor(item, generation)
+        if (attempt == 24 && (item.title != actual || state?.state != PlaybackState.STATE_PLAYING)) {
+            OfficialPlayerControl.open(this, item.audioId)
         }
+        handler.postDelayed({
+            verifyDirectOpen(item, generation, attempt + 1)
+        }, 250L)
     }
 
     private fun openOfficialContextFor(item: RedPacketItem?, generation: Int) {
-        if (item == null || item!!.deepLink == null || item!!.deepLink.isBlank()) return
+        if (item == null || item.deepLink.isBlank()) return
         val power: PowerManager? = getSystemService<PowerManager>(PowerManager::class.java)
         if (power != null && !power!!.isInteractive()) return
         try {
@@ -858,7 +892,8 @@ class MainActivity : Activity() {
             overridePendingTransition(0, 0)
             handler.postDelayed(
                 {
-                    if (generation == directSkipGeneration) {
+                    if (generation == directSkipGeneration && request.pending && !request.expired &&
+                        request.key == QueuePolicy.stableKey(item) && liveOfficialTitle() != item.title) {
                         if (PlaybackOwnership.releaseIfExternal(this, liveOfficialTitle()))
                             return@postDelayed
                         OfficialPlayerControl.open(this, item!!.audioId)
@@ -887,7 +922,13 @@ class MainActivity : Activity() {
     }
 
     private fun playTitleLegacy(title: String, sequenceDirection: Int) {
-        PlaybackOwnership.request(this, title, liveOfficialTitle())
+        val saved = QueueStore.load(this)
+        val target = saved.getOrNull(ListeningPolicy.titleIndex(saved, title))
+        if (target == null || ListeningPolicy.titleIndex(allItems, title) < 0) {
+            request.suspendForRetry("无法唯一定位，请刷新")
+            return
+        }
+        request.begin(target, liveOfficialTitle())
         if (title != actualMediaTitle) {
             switchingToTitle = title
             switchStartedAt = SystemClock.elapsedRealtime()
@@ -958,13 +999,10 @@ class MainActivity : Activity() {
         DedaoAccessibilityService.returnToListAndPlay(this, title, sequenceDirection)
     }
 
-    private fun startContinuousPlayback() {
-        getSharedPreferences("page_probe", Context.MODE_PRIVATE)
-            .edit()
-            .putLong("continuous_requested_at", System.currentTimeMillis())
-            .putBoolean("companion_queue_suspended", false)
-            .apply()
-        if (displayedItems.isEmpty()) {
+    private fun startContinuousPlayback(resume: Boolean = false) {
+        if (request.pending && !request.expired) return
+        val startOrder = displayedItems.toList()
+        if (!resume && startOrder.isEmpty()) {
             requestPageScan()
             return
         }
@@ -973,8 +1011,12 @@ class MainActivity : Activity() {
             startActivity(Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"))
             return
         }
-        PlaybackGuardService.start(this)
+        if (!PlaybackGuardService.start(this)) {
+            Toast.makeText(this, "后台守护启动失败，请检查后台权限", Toast.LENGTH_LONG).show()
+            return
+        }
         if (!DedaoSessionListener.ensureConnected(this)) {
+            resumeAfterBinding = resume
             pendingContinuousStart = true
             nowPlayingState!!.setText("正在启动连续播放监控…")
             val generation: Int = ++monitorWaitGeneration
@@ -982,14 +1024,21 @@ class MainActivity : Activity() {
             return
         }
         pendingContinuousStart = false
-        QueueStore.save(this, displayedItems, 0)
+        if (resume) {
+            resumeItem()
+            return
+        }
         val probe: android.content.SharedPreferences =
             getSharedPreferences("page_probe", Context.MODE_PRIVATE)
         probe.edit().remove("official_queue_failed_fingerprint").apply()
-        val first: RedPacketItem = displayedItems.get(0)
-        PlaybackOwnership.request(this, first.title, liveOfficialTitle())
-        if (first.audioId != null && !first.audioId.isBlank()) {
-            playDirect(first, 1, true)
+        val first = startOrder.first()
+        if (!QueueStore.eligible(this, first)) {
+            refreshCachedResults()
+            PlaybackGuardService.stop(this)
+            return
+        }
+        if (first.audioId.isNotBlank()) {
+            selectItem(first, startOrder, 1, true)
             return
         }
         if (!isAccessibilityEnabled) {
@@ -997,6 +1046,13 @@ class MainActivity : Activity() {
             requestPageScan()
             return
         }
+        if (startOrder.any { ListeningPolicy.titleIndex(allItems, it.title) < 0 }) {
+            Toast.makeText(this, "旧缓存含同名内容，请先刷新", Toast.LENGTH_SHORT).show()
+            PlaybackGuardService.stop(this)
+            return
+        }
+        QueueStore.save(this, startOrder, 0)
+        request.begin(first, liveOfficialTitle())
         if (
             (displayedFingerprint() == probe.getString("official_queue_fingerprint", "") &&
                 !probe.getBoolean("direct_skip_unreliable", false) &&
@@ -1021,7 +1077,7 @@ class MainActivity : Activity() {
         if (
             !DedaoAccessibilityService.syncOfficialQueue(
                 this,
-                ArrayList<RedPacketItem>(displayedItems),
+                ArrayList(queue()),
                 true,
             )
         ) {
@@ -1033,7 +1089,7 @@ class MainActivity : Activity() {
         if (generation != monitorWaitGeneration || !pendingContinuousStart) return
         if (DedaoSessionListener.isConnected) {
             pendingContinuousStart = false
-            startContinuousPlayback()
+            startContinuousPlayback(resumeAfterBinding)
             return
         }
         if (attempt == 5) DedaoSessionListener.repairBinding(this)
@@ -1076,11 +1132,11 @@ class MainActivity : Activity() {
             .putBoolean("direct_skip_unreliable", true)
             .remove("official_queue_fingerprint")
             .putString("direct_skip_status", "得到播放器队列已失效，正在重新同步")
-            .commit()
+            .apply()
         if (
             !DedaoAccessibilityService.syncOfficialQueue(
                 this,
-                ArrayList<RedPacketItem>(displayedItems),
+                ArrayList(queue()),
                 true,
             )
         ) {
@@ -1102,8 +1158,11 @@ class MainActivity : Activity() {
     }
 
     private fun updateNowPlaying() {
+        if (request.pending && request.expired) request.suspendForRetry("切换超时，请重试")
+        if (renderedDay != LocalDate.now()) applyFilters()
+        updatePrimary()
         val controller: MediaController? = dedaoController()
-        var current: RedPacketItem? = QueueStore.current(this)
+        val current = QueueStore.current(this)
         if (controller == null || current == null || controller!!.getMetadata() == null) {
             actualMediaTitle = ""
             nowPlayingTitle!!.setText(if (current == null) "选择一条有效内容开始播放" else current!!.title)
@@ -1113,6 +1172,7 @@ class MainActivity : Activity() {
             playbackBar!!.setProgress(0)
             updatePlayPauseVisual(false)
             setTransportEnabled(false)
+            updateSkipDismissState()
             return
         }
         val metadata: MediaMetadata = controller!!.getMetadata() ?: return
@@ -1128,6 +1188,19 @@ class MainActivity : Activity() {
         val duration: Long = Math.max(0L, metadata.getLong(MediaMetadata.METADATA_KEY_DURATION))
         val sessionPlaying: Boolean =
             state != null && state!!.getState() == PlaybackState.STATE_PLAYING
+        if (sessionPlaying) evictedPreviewTitle = ""
+        if (!sessionPlaying && evictedPreviewTitle.isNotEmpty() && title == evictedPreviewTitle) {
+            actualMediaTitle = ""
+            nowPlayingTitle!!.setText(current.title)
+            nowPlayingCourse!!.setText(current.course)
+            nowPlayingState!!.setText("等待播放")
+            nowPlayingProgress!!.setText("00:00 / 00:00")
+            playbackBar!!.setProgress(0)
+            updatePlayPauseVisual(false)
+            setTransportEnabled(false)
+            updateSkipDismissState()
+            return
+        }
 
         val probe: android.content.SharedPreferences =
             getSharedPreferences("page_probe", Context.MODE_PRIVATE)
@@ -1169,7 +1242,7 @@ class MainActivity : Activity() {
             val playingItem: RedPacketItem? = findActiveItem(title)
             val previousActual: String = actualMediaTitle
             actualMediaTitle = title
-            if (actualMediaTitle != previousActual && list != null) renderItems()
+            if ((actualMediaTitle != previousActual || lastRenderedKey != request.key) && list != null) renderItems()
             nowPlayingTitle!!.setText(title)
             val artist: String? = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST)
             nowPlayingCourse!!.setText(
@@ -1188,11 +1261,11 @@ class MainActivity : Activity() {
             return
         }
 
-        val actualItem: RedPacketItem? = QueueStore.selectTitle(this, title)
+        val actualItem = current?.takeIf { it.title == title && QueuePolicy.stableKey(it) == request.key }
+            ?: QueueStore.findTitle(this, title)
         val previousActual: String = actualMediaTitle
         actualMediaTitle = title
-        if (actualItem != null) current = actualItem
-        if (actualMediaTitle != previousActual && list != null) renderItems()
+        if ((actualMediaTitle != previousActual || lastRenderedKey != request.key) && list != null) renderItems()
 
         nowPlayingTitle!!.setText(title)
         val artist: String? = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST)
@@ -1229,8 +1302,7 @@ class MainActivity : Activity() {
 
     private fun findActiveItem(title: String?): RedPacketItem? {
         if (title == null || title!!.isBlank()) return null
-        for (item: RedPacketItem in allItems) if (title == item.title) return item
-        return null
+        return allItems.getOrNull(ListeningPolicy.titleIndex(allItems, title))
     }
 
     private fun updatePlayPauseVisual(playing: Boolean) {
@@ -1247,11 +1319,36 @@ class MainActivity : Activity() {
 
     private fun setTransportEnabled(enabled: Boolean) {
         // Pause must remain available while a previous/next request is being confirmed.
-        playPauseAction!!.setEnabled(dedaoController() != null)
+        playPauseAction!!.setEnabled(dedaoController() != null || QueueStore.current(this) != null)
         if (previousAction != null) previousAction!!.setEnabled(enabled)
         if (nextAction != null) nextAction!!.setEnabled(enabled)
         if (previousAction != null) previousAction!!.setAlpha(if (enabled) 1f else 0.35f)
         if (nextAction != null) nextAction!!.setAlpha(if (enabled) 1f else 0.35f)
+        updateSkipDismissState()
+    }
+
+    private fun currentPlayerItem(): RedPacketItem? {
+        if ((request.pending && !request.expired) || switchingToTitle.isNotBlank()) return null
+        val controller = dedaoController()
+        val current = QueueStore.current(this)
+        if (controller == null || current == null || controller.metadata == null) {
+            return current
+        }
+        val title = controller.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty()
+        val state = controller.playbackState
+        val sessionPlaying = state != null && state.state == PlaybackState.STATE_PLAYING
+        if (!sessionPlaying && evictedPreviewTitle.isNotEmpty() && title == evictedPreviewTitle) {
+            return current
+        }
+        return current.takeIf { it.title == title && QueuePolicy.stableKey(it) == request.key }
+            ?: QueueStore.findTitle(this, title)
+            ?: findActiveItem(title)
+    }
+
+    private fun updateSkipDismissState() {
+        val enabled = currentPlayerItem() != null
+        skipDismissAction?.isEnabled = enabled
+        skipDismissAction?.alpha = if (enabled) 1f else 0.32f
     }
 
     private fun formatPlaybackTime(millis: Long): String {
@@ -1260,21 +1357,36 @@ class MainActivity : Activity() {
     }
 
     private fun togglePlayback() {
+        if (request.pending) {
+            ++toggleGeneration
+            cancelPendingPlaybackSwitch()
+            suspendContinuousQueue()
+            applyPlaybackState(false)
+            return
+        }
         val controller: MediaController? = dedaoController()
-        if (controller == null) return
+        val current = QueueStore.current(this)
+        if (controller == null) {
+            if (current != null && QueueStore.eligible(this, current)) {
+                selectItem(current, queue(), 1, true)
+            }
+            return
+        }
         val state: PlaybackState? = controller!!.getPlaybackState()
         val sessionPlaying: Boolean =
             state != null && state!!.getState() == PlaybackState.STATE_PLAYING
+        if (!sessionPlaying && evictedPreviewTitle.isNotEmpty() &&
+            liveOfficialTitle() == evictedPreviewTitle &&
+            current != null && QueueStore.eligible(this, current)) {
+            evictedPreviewTitle = ""
+            selectItem(current, queue(), 1, true)
+            return
+        }
         val now: Long = SystemClock.elapsedRealtime()
         val baseline: Boolean = if (now - lastToggleAt < 800L) optimisticPlaying else sessionPlaying
         val desiredPlaying: Boolean = !baseline
-        if (
-            (desiredPlaying &&
-                findActiveItem(liveOfficialTitle()) != null &&
-                displayedIndexForTitle(liveOfficialTitle()) < 0)
-        ) {
-            val selected: RedPacketItem? = QueueStore.current(this)
-            if (selected != null) playDirect(selected, 1, false)
+        if (desiredPlaying && (request.retry.isNotEmpty() || !request.sameBoot && resumeAvailable())) {
+            startContinuousPlayback(true)
             return
         }
         lastToggleAt = now
@@ -1316,7 +1428,7 @@ class MainActivity : Activity() {
             return
         }
         if (attempt < 3) {
-            applyPlaybackState(desiredPlaying)
+            if (!desiredPlaying) applyPlaybackState(false)
             handler.postDelayed(
                 { verifyPlaybackState(desiredPlaying, generation, attempt + 1) },
                 if (attempt == 0) 450L else 800L,
@@ -1338,7 +1450,6 @@ class MainActivity : Activity() {
         switchingToTitle = ""
         switchStartedAt = 0L
         DedaoAccessibilityService.cancelPendingPlayback(this)
-        QueueStore.selectTitle(this, liveOfficialTitle())
         setTransportEnabled(true)
     }
 
@@ -1348,7 +1459,7 @@ class MainActivity : Activity() {
         val wasActive: Boolean = probe.getBoolean("companion_queue_active", false)
         probe
             .edit()
-            .remove("companion_resume_title")
+            .remove("companion_resume_title").remove("evidence_seq")
             .putBoolean("companion_queue_active", false)
             .putBoolean(
                 "companion_queue_suspended",
@@ -1368,6 +1479,7 @@ class MainActivity : Activity() {
             .remove("companion_resume_title")
             .putBoolean("companion_queue_suspended", false)
             .putBoolean("companion_queue_active", true)
+            .putLong("session_seen", SystemClock.elapsedRealtime())
             .putLong("playback_monitor_last_playing_at", System.currentTimeMillis())
             .putString("playback_monitor_status", "连续播放已恢复")
             .apply()
@@ -1392,32 +1504,15 @@ class MainActivity : Activity() {
     }
 
     private fun playAdjacent(forward: Boolean) {
-        val liveTitle: String = currentOfficialTitle()
-        var actualIndex: Int = displayedIndexForTitle(liveTitle)
-        if (actualIndex < 0) {
-            val stored: RedPacketItem? = QueueStore.current(this)
-            if (stored != null) actualIndex = displayedIndexForTitle(stored!!.title)
-        }
-        val targetIndex: Int = actualIndex + (if (forward) 1 else -1)
-        if (actualIndex < 0 || targetIndex < 0 || targetIndex >= displayedItems.size) {
-            Toast.makeText(this, if (forward) "已经是最后一条" else "已经是第一条", Toast.LENGTH_SHORT).show()
+        val items = queue()
+        val index = if (request.pinned) ListeningPolicy.index(items, request.key)
+            else ListeningPolicy.titleIndex(items, currentOfficialTitle())
+        val next = index + if (forward) 1 else -1
+        if (index < 0 || next !in items.indices) {
+            Toast.makeText(this, "请在播放队列中选择", Toast.LENGTH_SHORT).show()
             return
         }
-        val item: RedPacketItem = displayedItems.get(targetIndex)
-        QueueStore.save(this, displayedItems, targetIndex)
-        switchingToTitle = item.title
-        switchStartedAt = SystemClock.elapsedRealtime()
-        nowPlayingState!!.setText("正在切换…")
-        if (item.audioId != null && !item.audioId.isBlank()) {
-            val queueActive: Boolean =
-                getSharedPreferences("page_probe", Context.MODE_PRIVATE)
-                    .getBoolean("companion_queue_active", false)
-            playDirect(item, if (forward) 1 else -1, queueActive)
-        } else {
-            playTitleLegacy(item.title, if (forward) 1 else -1)
-        }
-        handler.postDelayed(Runnable({ this.updateNowPlaying() }), 80)
-        handler.postDelayed(Runnable({ this.updateNowPlaying() }), 300)
+        selectItem(items[next], items, if (forward) 1 else -1)
     }
 
     private fun currentOfficialTitle(): String {
@@ -1429,158 +1524,785 @@ class MainActivity : Activity() {
         return dedaoController()?.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty()
     }
 
-    private fun displayedIndexForTitle(title: String?): Int {
-        if (title == null || title!!.isBlank()) return -1
-        for (i: Int in displayedItems.indices) {
-            if (title == displayedItems.get(i).title) return i
-        }
-        return -1
-    }
+    private fun displayedIndexForTitle(title: String?) = ListeningPolicy.titleIndex(queue(), title)
 
-    private fun refreshCachedResults() {
+    private fun refreshCachedResults(syncLoad: Boolean = false) {
         val probe: android.content.SharedPreferences =
             getSharedPreferences("page_probe", Context.MODE_PRIVATE)
         val scanning: Boolean = probe.getBoolean("scan_requested", false)
-        val failed: Boolean = "bridge_failed" == probe.getString("scan_source", "")
-        var failureStatus: String? = probe.getString("scan_status", "同步未完成")
-        if (failureStatus == null || failureStatus!!.isBlank()) failureStatus = "同步未完成"
-        diagnosticAction!!.setVisibility(if (failed && !scanning) View.VISIBLE else View.GONE)
-        val count: Int = loadScannedItems(probe.getString("scan_items", "[]"))
+        val outcome = probe.getString("scan_source", "")
+        val failed = outcome == "bridge_failed" || outcome == "bridge_partial"
+        if (!probe.contains("scan_success_at") && outcome == "authenticated_bridge") {
+            // Migrate only a known successful pre-upgrade snapshot, never a failed attempt.
+            probe.edit().putLong("scan_success_at", probe.getLong("scan_finished_at", 0L))
+                .putBoolean("rights_verified", true).apply()
+        }
+        val stamp = probe.getLong("scan_success_at", 0L)
+        confirmedDate = if (stamp > 0) Instant.ofEpochMilli(stamp).atZone(ZoneId.systemDefault()).toLocalDate() else null
+        partialKeys = probe.getStringSet("scan_stale_dates", emptySet()).orEmpty()
+        syncNotice = when {
+            scanning -> ""
+            outcome == "bridge_failed" -> "刷新未完成"
+            outcome == "bridge_partial" -> "部分待确认"
+            else -> ""
+        }
+        val finishedAt = probe.getLong("scan_finished_at", 0L)
+        if (!scanning && failed && finishedAt > 0L && finishedAt != lastNotifiedScanAt) {
+            lastNotifiedScanAt = finishedAt
+            if (resumed) {
+                Toast.makeText(
+                    this,
+                    if (outcome == "bridge_failed") "刷新未完成，当前显示上次记录" else "部分红包信息待确认，可稍后重新刷新",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
         refreshAction!!.setEnabled(!scanning)
-        if (count > 0) {
-            rebuildCourseFilter()
-            applyFilters()
-            syncBanner!!.setVisibility(if (scanning || failed) View.VISIBLE else View.GONE)
-            if (scanning) syncStatus!!.setText(probe.getString("scan_status", "正在向得到确认红包权益…"))
-            else if (failed) syncStatus!!.setText(failureStatus)
-        } else if (scanning) {
-            syncBanner!!.setVisibility(View.VISIBLE)
-            syncStatus!!.setText(probe.getString("scan_status", "正在同步有效红包…"))
-            renderEmpty("正在同步，请稍候…")
-        } else if (failed) {
-            syncBanner!!.setVisibility(View.VISIBLE)
-            syncStatus!!.setText(failureStatus)
-            renderEmpty("同步未完成，可重试或复制诊断反馈")
+        val rawJson = probe.getString("scan_items", "[]").orEmpty()
+        val loadGen = ++scanLoadGeneration
+        val cached = if (syncLoad) QueueStore.readScannedItems(rawJson) else QueueStore.peekScannedItems(rawJson)
+        if (cached != null) {
+            applyLoadedScannedItems(cached, scanning, failed, outcome)
         } else {
-            syncBanner!!.setVisibility(View.VISIBLE)
-            syncStatus!!.setText("尚未同步有效红包")
-            renderEmpty("点击刷新，由得到确认当前有效红包")
+            QueueStore.loadScannedItemsAsync(rawJson) { parsed ->
+                runOnUiThread {
+                    if (loadGen == scanLoadGeneration && !isFinishing && !isDestroyed) {
+                        applyLoadedScannedItems(parsed, scanning, failed, outcome)
+                    }
+                }
+            }
         }
         renderPermissions()
     }
 
-    private fun loadScannedItems(json: String?): Int {
-        try {
-            val array: JSONArray = JSONArray(if (json == null) "[]" else json)
-            allItems.clear()
-            for (i: Int in 0 until array.length()) {
-                val value: JSONObject? = array.optJSONObject(i)
-                if (value != null) allItems.add(RedPacketItem.fromStored(value!!))
+    private fun applyLoadedScannedItems(
+        loaded: List<RedPacketItem>,
+        scanning: Boolean,
+        failed: Boolean,
+        outcome: String?,
+    ) {
+        allItems.clear()
+        allItems.addAll(loaded)
+        if (allItems.isNotEmpty()) {
+            applyFilters()
+        } else {
+            displayedItems.clear()
+            playOrder = emptyList()
+            latestUrgentCount = 0
+            latestCourseSnapshot = SortAndFilterPolicy.CourseFilterSnapshot(0, 0, emptyList())
+            updateFilterControls()
+            updatePrimary()
+            renderEmpty(when {
+                scanning -> "正在同步，请稍候…"
+                failed -> "同步未完成，请点击刷新重试"
+                outcome == "bridge_empty" -> "暂无有效红包"
+                else -> "点击刷新，由得到确认当前有效红包"
+            })
+        }
+        syncPreviewQueueAfterRefresh(scanning, outcome)
+    }
+
+    private fun syncPreviewQueueAfterRefresh(scanning: Boolean, outcome: String?) {
+        if (scanning || outcome == "bridge_failed") return
+        val controller = dedaoController()
+        val state = controller?.playbackState?.state
+        val isPlaying = state == PlaybackState.STATE_PLAYING ||
+            state == PlaybackState.STATE_BUFFERING ||
+            state == PlaybackState.STATE_CONNECTING
+        val isSwitching = (request.pending && !request.expired) || switchingToTitle.isNotBlank()
+        val current = QueueStore.current(this)
+        val action = ListeningPolicy.decidePreviewQueueAfterRefresh(
+            isPlaying = isPlaying,
+            isSwitching = isSwitching,
+            currentItem = current,
+            validItems = allItems,
+            displayedItems = displayedItems,
+            remainingDays = ::remaining,
+        )
+        if (action == ListeningPolicy.PreviewQueueAction.KEEP) return
+        if (current != null) evictedPreviewTitle = current.title
+        val updatedQueue =
+            if (action == ListeningPolicy.PreviewQueueAction.REPLACE_WITH_DISPLAYED) {
+                displayedItems.toList()
+            } else {
+                emptyList()
             }
-            return allItems.size
-        } catch (ignored: Exception) {
-            allItems.clear()
-            return 0
+        QueueStore.save(this, updatedQueue, 0)
+        getSharedPreferences("page_probe", Context.MODE_PRIVATE).edit()
+            .putBoolean("companion_queue_active", false)
+            .putBoolean("companion_queue_suspended", false)
+            .remove("request_key")
+            .remove("confirmed_key")
+            .remove("request_retry")
+            .remove("companion_owned_title")
+            .remove("companion_resume_title")
+            .remove("evidence_seq")
+            .apply()
+        updateNowPlaying()
+    }
+
+    private fun retryColdStartBridgeIfNeeded(probe: android.content.SharedPreferences) {
+        val attemptId = probe.getString("scan_attempt_id", null)
+        val shouldRetry = ListeningPolicy.shouldRetryColdStartBridge(
+            scanRequested = probe.getBoolean("scan_requested", false),
+            scanSource = probe.getString("scan_source", ""),
+            attemptId = attemptId,
+            retriedAttemptId = probe.getString("scan_cold_retry_attempt", null),
+            bridgeStage = probe.getString("bridge_stage", ""),
+            scanStartedAt = probe.getLong("scan_started_at", 0L),
+            stageAt = probe.getLong("bridge_stage_at", 0L),
+            now = System.currentTimeMillis(),
+        )
+        if (!shouldRetry || attemptId.isNullOrBlank()) return
+        probe.edit()
+            .putString("scan_cold_retry_attempt", attemptId)
+            .putString("scan_status", "得到冷启动中，正在自动重试确认…")
+            .apply()
+        DiagnosticReport.mark(this, "cold_start_retry", "attempt=$attemptId")
+        try {
+            val bridgeUrl: String = DedaoBridgeServer.start(this)
+            val route: String =
+                ("igetapp://activity/detail?url=" + URLEncoder.encode(bridgeUrl, "UTF-8"))
+            val intent: Intent = Intent(Intent.ACTION_VIEW, Uri.parse(route))
+            intent.setPackage("com.luojilab.player")
+            intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            startActivity(intent)
+            overridePendingTransition(0, 0)
+        } catch (error: Exception) {
+            DiagnosticReport.mark(this, "cold_start_retry_failed", error.javaClass.getSimpleName())
         }
     }
 
-    private fun rebuildCourseFilter() {
-        val previous: String =
-            getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
-                .getString("course_filter", "全部课程") ?: "全部课程"
-        val courses: MutableSet<String> = LinkedHashSet<String>()
-        for (item: RedPacketItem in allItems) if (!item.course.isBlank()) courses.add(item.course)
-        val values: ArrayList<String> = ArrayList<String>()
-        values.add("全部课程")
-        values.addAll(courses)
-        courseFilter!!.setAdapter(adapter(values))
-        courseFilter!!.setSelection(Math.max(0, values.indexOf(previous)))
+    private fun loadAndMigrateSortOrder(): Int {
+        val prefs = getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
+        val alreadyMigrated = prefs.getBoolean("sort_order_v2_migrated", false)
+        val saved = if (prefs.contains("sort_order")) prefs.getInt("sort_order", 0) else null
+        val migrated = SortAndFilterPolicy.migrateSortOrder(saved, alreadyMigrated)
+        if (!alreadyMigrated || saved != migrated || prefs.contains("play_sort")) {
+            prefs.edit()
+                .putInt("sort_order", migrated)
+                .putBoolean("sort_order_v2_migrated", true)
+                .remove("play_sort")
+                .apply()
+        }
+        return migrated
     }
 
     private fun applyFilters() {
-        if (list == null || sortOrder == null || courseFilter == null) return
-        val previouslyCurrent: RedPacketItem? = QueueStore.current(this)
-        val selectedCourse: String =
-            if (courseFilter!!.getSelectedItem() == null) "全部课程"
-            else (courseFilter!!.getSelectedItem()).toString()
-        displayedItems.clear()
-        val orderPosition: Int = sortOrder!!.getSelectedItemPosition()
-        var filtered: List<RedPacketItem> =
-            QueuePolicy.apply(
-                allItems,
-                selectedCourse,
-                hideCompletedFilter != null && hideCompletedFilter!!.isChecked(),
-                orderPosition != 1,
-                hideIgnoredFilter?.isChecked == true,
-                ignoredItemKeys(),
+        if (list == null) return
+        renderedDay = LocalDate.now()
+        val ignored = ignoredItemKeys()
+        val removed = removedQueueKeys()
+        val baseEligiblePool =
+            SortAndFilterPolicy.filterEligiblePool(
+                source = allItems,
+                hideCompleted = hideCompleted,
+                hideIgnored = hideIgnored,
+                ignoredKeys = ignored,
+                removedKeys = removed,
+                urgentOnly = false,
+                remainingDays = ::remaining,
             )
-        if (orderPosition == 2) {
-            filtered = QueuePolicy.applyCustomOrder(filtered, loadCustomQueueOrder())
-        }
-        displayedItems.addAll(QueuePolicy.excluding(filtered, removedQueueKeys()))
-        var preservedIndex: Int = 0
-        if (previouslyCurrent != null) {
-            for (i: Int in displayedItems.indices) {
-                if (
-                    QueuePolicy.stableKey(previouslyCurrent) ==
-                        QueuePolicy.stableKey(displayedItems.get(i))
-                ) {
-                    preservedIndex = i
-                    break
+        val effectivePool =
+            if (urgentOnly) {
+                SortAndFilterPolicy.filterEligiblePool(
+                    source = allItems,
+                    hideCompleted = hideCompleted,
+                    hideIgnored = hideIgnored,
+                    ignoredKeys = ignored,
+                    removedKeys = removed,
+                    urgentOnly = true,
+                    remainingDays = ::remaining,
+                )
+            } else {
+                baseEligiblePool
+            }
+        latestCourseSnapshot = SortAndFilterPolicy.summarizeCourses(effectivePool, pinnedCourses, ::remaining)
+        if (allItems.isNotEmpty()) {
+            val resolved = SortAndFilterPolicy.resolveCourseFilter(selectedCourse, latestCourseSnapshot)
+            if (resolved != selectedCourse) {
+                selectedCourse = resolved
+                if (!urgentOnly) {
+                    getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
+                        .edit()
+                        .putString("course_filter", selectedCourse)
+                        .apply()
                 }
             }
         }
-        QueueStore.save(this, displayedItems, preservedIndex)
+        val urgentScope =
+            if (selectedCourse == SortAndFilterPolicy.ALL_COURSES) baseEligiblePool
+            else baseEligiblePool.filter { it.course == selectedCourse }
+        latestUrgentCount = SortAndFilterPolicy.countUrgent(urgentScope, ::remaining)
+        val ordered =
+            SortAndFilterPolicy.filterAndSort(
+                eligiblePool = effectivePool,
+                selectedCourse = selectedCourse,
+                sortOrder = currentSortOrder,
+                customOrderKeys = loadCustomQueueOrder(),
+                pinnedCourses = pinnedCourses.toSet(),
+                remainingDays = ::remaining,
+            )
+        playOrder = ordered
+        displayedItems.clear()
+        displayedItems.addAll(ordered)
+        updateFilterControls()
         renderItems()
-        handler.removeCallbacks(queueSync)
-        handler.postDelayed(queueSync, 700)
     }
 
-    private fun displayedFingerprint(): String {
-        val titles: JSONArray = JSONArray()
-        for (item: RedPacketItem in displayedItems) titles.put(item.title)
-        return titles.toString()
-    }
+    private fun updateFilterControls() {
+        val option = SortAndFilterPolicy.sortOption(currentSortOrder)
+        sortCapsuleText?.text = option.title
+        sortCapsule?.contentDescription = "排序方式：${option.title}"
 
-    private fun allDisplayedItemsHaveAudioIds(): Boolean {
-        if (displayedItems.isEmpty()) return false
-        for (item: RedPacketItem in displayedItems) {
-            if (item.audioId == null || item.audioId.isBlank()) return false
+        val displayCourse =
+            if (allItems.isEmpty()) SortAndFilterPolicy.ALL_COURSES else selectedCourse
+        val isCourseFiltered = displayCourse != SortAndFilterPolicy.ALL_COURSES
+        val courseCount = SortAndFilterPolicy.selectedCourseCount(displayCourse, latestCourseSnapshot)
+
+        courseCapsuleText?.apply {
+            text = displayCourse
+            setTextColor(if (isCourseFiltered) ORANGE else INK)
+            typeface = if (isCourseFiltered) Typeface.DEFAULT_BOLD else MEDIUM_TYPEFACE
         }
-        return true
+        courseCapsuleCount?.apply {
+            text = "$courseCount 讲"
+            setTextColor(if (isCourseFiltered) ORANGE else MUTED)
+            background = roundRect(if (isCourseFiltered) BADGE_ORANGE_BG else BADGE_GRAY_BG, 8)
+        }
+        courseCapsuleArrow?.setTextColor(if (isCourseFiltered) ORANGE else MUTED)
+        courseCapsule?.apply {
+            background = capsuleRipple(
+                if (isCourseFiltered) ACTIVE_ORANGE_BG else Color.WHITE,
+                if (isCourseFiltered) ACTIVE_ORANGE_BORDER else LINE,
+                11,
+            )
+            contentDescription = "按课程筛选：$displayCourse，共 $courseCount 讲"
+        }
+
+        summaryLabel?.text = SortAndFilterPolicy.countLabel(displayedItems.size)
+        urgentOnlyChip?.let { chip ->
+            if (latestUrgentCount == 0 && !urgentOnly) {
+                chip.visibility = View.GONE
+            } else {
+                chip.visibility = View.VISIBLE
+                chip.text = SortAndFilterPolicy.urgentChipLabel(latestUrgentCount, urgentOnly)
+                if (urgentOnly) {
+                    chip.setTextColor(Color.WHITE)
+                    chip.typeface = Typeface.DEFAULT_BOLD
+                    chip.background = capsuleRipple(ORANGE, ORANGE, 14)
+                } else {
+                    chip.setTextColor(ORANGE)
+                    chip.typeface = MEDIUM_TYPEFACE
+                    chip.background = capsuleRipple(CHIP_ORANGE_BG, URGENT_OFF_BORDER, 14)
+                }
+                chip.contentDescription =
+                    "只看今明到期，共 ${latestUrgentCount} 讲，${if (urgentOnly) "已开启" else "未开启"}"
+            }
+        }
+        syncNoticeBanner?.apply {
+            if (syncNotice.isNotBlank()) {
+                text = syncNotice
+                visibility = View.VISIBLE
+            } else {
+                visibility = View.GONE
+            }
+        }
+        hideCompletedChip?.let { styleFilterChip(it, "隐藏已学", hideCompleted) }
+        hideIgnoredChip?.let { styleFilterChip(it, "隐藏不听", hideIgnored) }
     }
+
+    private fun buildFilterChip(label: String, onToggle: () -> Unit): TextView =
+        TextView(this).apply {
+            textSize = 11.5f
+            gravity = Gravity.CENTER
+            setSingleLine(true)
+            includeFontPadding = false
+            setPadding(dp(8), 0, dp(8), 0)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onToggle() }
+            styleFilterChip(this, label, false)
+        }
+
+    private fun styleFilterChip(chip: TextView, label: String, active: Boolean) {
+        chip.text = if (active) "✓ $label" else label
+        chip.setTextColor(if (active) ORANGE else MUTED)
+        chip.typeface = if (active) MEDIUM_TYPEFACE else Typeface.DEFAULT
+        chip.background = capsuleRipple(
+            if (active) CHIP_ORANGE_BG else CHIP_GRAY_BG,
+            if (active) ACTIVE_ORANGE_BORDER else CHIP_GRAY_BORDER,
+            15,
+        )
+        chip.contentDescription = "$label：${if (active) "已开启" else "未开启"}"
+    }
+
+    private fun showSortPickerDialog() {
+        val dialog = Dialog(this, R.style.BottomSheetDialogTheme)
+        val sheet = buildBottomPickerSheet(dialog, "排序方式")
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xFFFFFFFF.toInt())
+            setPadding(dp(14), dp(12), dp(14), dp(20))
+        }
+        SortAndFilterPolicy.SORT_OPTIONS.forEachIndexed { index, option ->
+            val selected = option.id == currentSortOrder
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                background = capsuleRipple(
+                    if (selected) SHEET_SELECTED_BG else SHEET_OPTION_BG,
+                    if (selected) ACTIVE_ORANGE_BORDER else LINE,
+                    12,
+                )
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    currentSortOrder = option.id
+                    getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
+                        .edit()
+                        .putInt("sort_order", currentSortOrder)
+                        .putBoolean("sort_order_v2_migrated", true)
+                        .apply()
+                    applyFilters()
+                    dialog.dismiss()
+                }
+            }
+            val copy = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            copy.addView(
+                text(option.title, 15, if (selected) ORANGE else INK, Typeface.BOLD),
+                matchWrap(),
+            )
+            val subtitle = text(
+                option.subtitle,
+                12,
+                if (selected) ACTIVE_SUBTITLE else MUTED,
+                Typeface.NORMAL,
+            ).apply {
+                setPadding(0, dp(3), 0, 0)
+            }
+            copy.addView(subtitle, matchWrap())
+            row.addView(copy, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            if (selected) {
+                val check = text("✓", 17, ORANGE, Typeface.BOLD).apply {
+                    setPadding(dp(10), 0, 0, 0)
+                }
+                row.addView(
+                    check,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ),
+                )
+            }
+            val rowParams = matchWrap().apply {
+                if (index < SortAndFilterPolicy.SORT_OPTIONS.lastIndex) bottomMargin = dp(8)
+            }
+            content.addView(row, rowParams)
+        }
+        sheet.addView(content, matchWrap())
+        showBottomSheetDialog(dialog, sheet)
+    }
+
+    private fun showCoursePickerDialog() {
+        renderedDay = LocalDate.now()
+        fun computeSnapshot(): SortAndFilterPolicy.CourseFilterSnapshot {
+            val pool =
+                SortAndFilterPolicy.filterEligiblePool(
+                    source = allItems,
+                    hideCompleted = hideCompleted,
+                    hideIgnored = hideIgnored,
+                    ignoredKeys = ignoredItemKeys(),
+                    removedKeys = removedQueueKeys(),
+                    urgentOnly = urgentOnly,
+                    remainingDays = ::remaining,
+                )
+            return SortAndFilterPolicy.summarizeCourses(pool, pinnedCourses, ::remaining)
+        }
+
+        val initialSnapshot = computeSnapshot()
+        latestCourseSnapshot = initialSnapshot
+
+        val dialog = Dialog(this, R.style.BottomSheetDialogTheme)
+        val selectCourse: (String) -> Unit = { target ->
+            selectedCourse = target
+            getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
+                .edit()
+                .putString("course_filter", selectedCourse)
+                .apply()
+            applyFilters()
+            dialog.dismiss()
+        }
+        val canReset = selectedCourse != SortAndFilterPolicy.ALL_COURSES
+        val sheet = buildBottomPickerSheet(
+            dialog = dialog,
+            title = "按课程筛选",
+            actionLabel = if (canReset) "查看全部" else null,
+            onAction = if (canReset) ({ selectCourse(SortAndFilterPolicy.ALL_COURSES) }) else null,
+            subtitle = "点右侧置顶，常听课程自动排前",
+        )
+
+        val pinnedWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xFFFFFFFF.toInt())
+            setPadding(dp(14), dp(10), dp(14), dp(8))
+        }
+        pinnedWrap.addView(
+            buildCourseOptionRow(
+                title = SortAndFilterPolicy.ALL_COURSES,
+                count = initialSnapshot.totalCount,
+                urgentBadge = if (initialSnapshot.totalUrgentCount > 0) "今明到期 ${initialSnapshot.totalUrgentCount} 讲" else null,
+                selected = selectedCourse == SortAndFilterPolicy.ALL_COURSES,
+                showPinButton = false,
+                pinned = false,
+                onTogglePin = null,
+                onClick = { selectCourse(SortAndFilterPolicy.ALL_COURSES) },
+            ),
+            matchWrap(),
+        )
+        sheet.addView(pinnedWrap, matchWrap())
+
+        val sectionDivider = View(this).apply { setBackgroundColor(LINE) }
+        sheet.addView(sectionDivider, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)))
+
+        val maxListHeight = Math.min(
+            (resources.displayMetrics.heightPixels * 0.54f).toInt(),
+            dp(420),
+        )
+        val scroll = MaxHeightScrollView(this, maxListHeight).apply {
+            setBackgroundColor(0xFFFFFFFF.toInt())
+            isVerticalScrollBarEnabled = true
+            setClipToPadding(false)
+        }
+        val listContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xFFFFFFFF.toInt())
+            setPadding(dp(14), dp(10), dp(14), dp(20))
+        }
+
+        fun renderCourseRows() {
+            val snapshot = computeSnapshot()
+            latestCourseSnapshot = snapshot
+            listContainer.removeAllViews()
+            if (snapshot.courses.isEmpty()) {
+                val emptyHint = text(
+                    if (allItems.isEmpty()) "暂无同步课程，请先点击刷新" else "当前筛选下没有可选课程",
+                    13,
+                    MUTED,
+                    Typeface.NORMAL,
+                ).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(0, dp(22), 0, dp(22))
+                }
+                listContainer.addView(emptyHint, matchWrap())
+                return
+            }
+            snapshot.courses.forEachIndexed { index, entry ->
+                val row = buildCourseOptionRow(
+                    title = entry.course,
+                    count = entry.count,
+                    urgentBadge = if (entry.urgentCount > 0) "含临期" else null,
+                    selected = selectedCourse == entry.course,
+                    showPinButton = true,
+                    pinned = entry.pinned,
+                    onTogglePin = {
+                        togglePinnedCourse(entry.course)
+                        renderCourseRows()
+                    },
+                    onClick = { selectCourse(entry.course) },
+                )
+                val rowParams = matchWrap().apply {
+                    if (index < snapshot.courses.lastIndex) bottomMargin = dp(8)
+                }
+                listContainer.addView(row, rowParams)
+            }
+        }
+        renderCourseRows()
+
+        scroll.addView(
+            listContainer,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        sheet.addView(scroll, matchWrap())
+        showBottomSheetDialog(dialog, sheet)
+    }
+
+    private fun buildCourseOptionRow(
+        title: String,
+        count: Int,
+        urgentBadge: String?,
+        selected: Boolean,
+        showPinButton: Boolean,
+        pinned: Boolean,
+        onTogglePin: (() -> Unit)?,
+        onClick: () -> Unit,
+    ): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(10), dp(10))
+            background = capsuleRipple(
+                if (selected) SHEET_SELECTED_BG else SHEET_OPTION_BG,
+                if (selected) ACTIVE_ORANGE_BORDER else LINE,
+                12,
+            )
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onClick() }
+        }
+        val left = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val titleView = text(title, 14, if (selected) ORANGE else INK, Typeface.NORMAL).apply {
+            typeface = if (selected) Typeface.DEFAULT_BOLD else MEDIUM_TYPEFACE
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setLineSpacing(0f, 1.08f)
+        }
+        left.addView(titleView, matchWrap())
+        if (!urgentBadge.isNullOrBlank()) {
+            val tag = text(urgentBadge, 10, ORANGE, Typeface.BOLD).apply {
+                textSize = 10.5f
+                setPadding(dp(6), dp(2), dp(6), dp(2))
+                background = roundRect(BADGE_ORANGE_BG, 6)
+            }
+            val tagParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(4) }
+            left.addView(tag, tagParams)
+        }
+        row.addView(left, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val badge = text("$count 讲", 11, if (selected) ORANGE else MUTED, Typeface.BOLD).apply {
+            textSize = 11.5f
+            setSingleLine(true)
+            includeFontPadding = false
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = roundRect(if (selected) BADGE_ORANGE_BG else BADGE_GRAY_BG, 10)
+        }
+        val badgeParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { marginStart = dp(8) }
+        row.addView(badge, badgeParams)
+
+        if (showPinButton && onTogglePin != null) {
+            val pinTouchBox = FrameLayout(this).apply {
+                setPadding(dp(5), dp(4), dp(2), dp(4))
+                isClickable = true
+                isFocusable = true
+                contentDescription = if (pinned) "取消置顶 $title" else "置顶 $title"
+                setOnClickListener { onTogglePin() }
+            }
+            val pinPill = TextView(this).apply {
+                text = if (pinned) "已置顶" else "置顶"
+                textSize = 11.5f
+                gravity = Gravity.CENTER
+                setSingleLine(true)
+                includeFontPadding = false
+                setPadding(dp(9), dp(5), dp(9), dp(5))
+                if (pinned) {
+                    setTextColor(Color.WHITE)
+                    typeface = Typeface.DEFAULT_BOLD
+                    background = capsuleRipple(ORANGE, ORANGE, 12)
+                } else {
+                    setTextColor(MUTED)
+                    typeface = MEDIUM_TYPEFACE
+                    background = capsuleRipple(Color.WHITE, CHIP_GRAY_BORDER, 12)
+                }
+            }
+            pinTouchBox.addView(
+                pinPill,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER,
+                ),
+            )
+            val pinParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(2) }
+            row.addView(pinTouchBox, pinParams)
+        }
+
+        if (selected) {
+            val check = text("✓", 15, ORANGE, Typeface.BOLD).apply {
+                setPadding(dp(6), 0, dp(2), 0)
+            }
+            row.addView(
+                check,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+        return row
+    }
+
+    private fun buildBottomPickerSheet(
+        dialog: Dialog,
+        title: String,
+        actionLabel: String? = null,
+        onAction: (() -> Unit)? = null,
+        subtitle: String? = null,
+    ): LinearLayout {
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundTopRect(0xFFFFFFFF.toInt(), 20)
+            alpha = 1f
+            isClickable = true
+        }
+        val handle = View(this).apply {
+            background = roundRect(HANDLE_GRAY, 2)
+        }
+        val handleParams = LinearLayout.LayoutParams(dp(36), dp(4)).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            topMargin = dp(10)
+            bottomMargin = dp(4)
+        }
+        sheet.addView(handle, handleParams)
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(18), dp(4), dp(12), if (subtitle.isNullOrBlank()) dp(10) else dp(4))
+        }
+        header.addView(
+            text(title, 16, INK, Typeface.BOLD),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        if (!actionLabel.isNullOrBlank() && onAction != null) {
+            val action = text(actionLabel, 13, ORANGE, Typeface.BOLD).apply {
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = RippleDrawable(
+                    ColorStateList.valueOf(0x1aff6a2a),
+                    null,
+                    roundRect(Color.WHITE, 8),
+                )
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { onAction() }
+            }
+            header.addView(
+                action,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+        val close = text("✕", 16, MUTED, Typeface.NORMAL).apply {
+            gravity = Gravity.CENTER
+            contentDescription = "关闭"
+            background = RippleDrawable(
+                ColorStateList.valueOf(0x14000000),
+                null,
+                roundRect(Color.WHITE, 18),
+            )
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { dialog.dismiss() }
+        }
+        header.addView(close, LinearLayout.LayoutParams(dp(36), dp(36)))
+        sheet.addView(header, matchWrap())
+
+        if (!subtitle.isNullOrBlank()) {
+            val subView = text(subtitle, 12, MUTED, Typeface.NORMAL).apply {
+                setBackgroundColor(0xFFFFFFFF.toInt())
+                setPadding(dp(18), 0, dp(18), dp(10))
+            }
+            sheet.addView(subView, matchWrap())
+        }
+
+        val divider = View(this).apply { setBackgroundColor(LINE) }
+        sheet.addView(divider, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)))
+        return sheet
+    }
+
+    private fun showBottomSheetDialog(dialog: Dialog, content: View) {
+        content.alpha = 1f
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            content.isForceDarkAllowed = false
+        }
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.setContentView(content)
+        dialog.setCanceledOnTouchOutside(true)
+        val window: Window? = dialog.window
+        if (window != null) {
+            window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            window.setWindowAnimations(0)
+            window.decorView.setPadding(0, 0, 0, 0)
+            window.setGravity(Gravity.BOTTOM)
+            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                window.setBackgroundBlurRadius(0)
+            }
+            val attributes: WindowManager.LayoutParams = window.attributes
+            attributes.dimAmount = 0.45f
+            attributes.alpha = 1.0f
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                attributes.blurBehindRadius = 0
+            }
+            window.attributes = attributes
+        }
+        dialog.show()
+        dialog.window?.setLayout(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+    }
+
+    private fun remaining(item: RedPacketItem) =
+        ExpiryPolicy.remaining(item.expiresOn, confirmedDate, renderedDay)
+
+    private fun expiry(item: RedPacketItem): String {
+        val label = ExpiryPolicy.label(item.expiresOn, remaining(item))
+        return if (QueuePolicy.stableKey(item) in partialKeys && item.expiresOn.isNotBlank())
+            "$label · 上次记录" else label
+    }
+
+    private fun displayedFingerprint() = JSONArray(queue().map { it.title }).toString()
 
     private fun renderItems() {
         revealedItem?.close()
         revealedItem = null
         list!!.removeAllViews()
-        episodeRows.clear()
+        lastRenderedKey = request.key
+        updatePrimary()
         if (displayedItems.isEmpty()) {
-            renderEmpty(if (allItems.isEmpty()) "还没有同步到有效内容" else "当前筛选下没有内容")
-            primaryAction!!.setText(if (allItems.isEmpty()) "同步有效红包" else "没有可播放内容")
-            primaryAction!!.setEnabled(allItems.isEmpty())
+            val emptyMessage = when {
+                allItems.isEmpty() -> "还没有同步到有效内容"
+                urgentOnly -> "今明到期下暂无内容，可点上方「✓ 今明」取消筛选"
+                else -> "当前筛选下没有内容"
+            }
+            renderEmpty(emptyMessage)
             return
         }
-        val count: TextView = text("有效内容  ·  " + displayedItems.size + " 条", 14, INK, Typeface.BOLD)
-        count.setPadding(dp(16), dp(10), dp(16), dp(9))
-        list!!.addView(count, matchWrap())
         if (!getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
                 .getBoolean("item_actions_discovered", false)) {
-            val itemActionsHint = text("左滑或长按内容可忽略", 12, MUTED, Typeface.NORMAL).apply {
-                setPadding(dp(16), 0, dp(16), dp(8))
+            val itemActionsHint = text("左滑或长按内容可标记不听", 12, MUTED, Typeface.NORMAL).apply {
+                setPadding(dp(16), dp(2), dp(16), dp(6))
             }
             list!!.addView(itemActionsHint, matchWrap())
         }
-        val current: RedPacketItem? = QueueStore.current(this)
         val ignoredKeys: Set<String> = ignoredItemKeys()
+        val pinnedSet: Set<String> = pinnedCourses.toSet()
         var groupCourse: String? = null
         var group: LinearLayout? = null
         for (i: Int in displayedItems.indices) {
             val item: RedPacketItem = displayedItems.get(i)
-            val index: Int = i
             val selected: Boolean =
-                if (actualMediaTitle.isBlank()) current != null && current!!.id == item.id
-                else actualMediaTitle == item.title
+                request.key == QueuePolicy.stableKey(item)
 
             val courseName: String = if (item.course.isBlank()) "未识别课程" else item.course
             if (courseName != groupCourse) {
@@ -1595,9 +2317,27 @@ class MainActivity : Activity() {
                 val courseIcon: ImageView = ImageView(this)
                 courseIcon.setImageResource(com.dingaimin.dedaocompanion.R.drawable.ic_launcher)
                 courseHeader.addView(courseIcon, LinearLayout.LayoutParams(dp(30), dp(30)))
-                val courseTitle: TextView = text(courseName, 14, INK, Typeface.BOLD)
+                val courseTitle: TextView = text(courseName, 14, INK, Typeface.BOLD).apply {
+                    setSingleLine(true)
+                    ellipsize = TextUtils.TruncateAt.END
+                    gravity = Gravity.CENTER_VERTICAL
+                }
                 courseTitle.setPadding(dp(9), 0, 0, 0)
                 courseHeader.addView(courseTitle, LinearLayout.LayoutParams(0, dp(34), 1f))
+                if (courseName in pinnedSet) {
+                    val pinnedBadge = text("置顶", 10, ORANGE, Typeface.BOLD).apply {
+                        textSize = 10.5f
+                        setSingleLine(true)
+                        includeFontPadding = false
+                        setPadding(dp(7), dp(3), dp(7), dp(3))
+                        background = roundRect(BADGE_ORANGE_BG, 8)
+                    }
+                    val badgeParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { marginStart = dp(8) }
+                    courseHeader.addView(pinnedBadge, badgeParams)
+                }
                 group!!.addView(
                     courseHeader,
                     LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)),
@@ -1627,30 +2367,20 @@ class MainActivity : Activity() {
             itemTitle.setMaxLines(2)
             itemTitle.setEllipsize(TextUtils.TruncateAt.END)
             val ignored: Boolean = QueuePolicy.stableKey(item) in ignoredKeys
-            val learningState: String =
-                (if (ignored) "已忽略  ·  " else "") + item.validityLabel()
-            val metaRow: LinearLayout = LinearLayout(this)
-            metaRow.setGravity(Gravity.CENTER_VERTICAL)
-            val validity: TextView =
-                text(
-                    learningState,
-                    11,
-                    if (selected) ORANGE else MUTED,
-                    if (selected) Typeface.BOLD else Typeface.NORMAL,
-                )
-            validity.setSingleLine(true)
-            validity.setEllipsize(TextUtils.TruncateAt.END)
             val canRead = item.hasArticleTextLink
-            val actionHint = text(
-                if (canRead) "看原文" else if (selected) "当前播放" else "点击播放",
-                11, if (canRead || selected) ORANGE else MUTED, Typeface.BOLD,
-            )
-            actionHint.setPadding(0, 0, dp(10), 0)
-            metaRow.addView(actionHint)
-            metaRow.addView(
-                validity,
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
-            )
+            val metaRow = LinearLayout(this)
+            metaRow.gravity = Gravity.CENTER_VERTICAL
+            val validity = text(expiry(item), 12,
+                if (remaining(item) in listOf(0L, 1L)) ORANGE else INK, Typeface.BOLD)
+            val secondary = listOfNotNull(if (canRead) "看原文" else null,
+                if (item.completed) "已学完" else null, if (ignored) "不听" else null)
+                .joinToString(" · ")
+            val actionHint = text(secondary, 11, if (canRead) ORANGE else MUTED, Typeface.NORMAL)
+            actionHint.setSingleLine(true)
+            actionHint.ellipsize = TextUtils.TruncateAt.END
+            actionHint.setPadding(dp(8), 0, 0, 0)
+            metaRow.addView(validity)
+            metaRow.addView(actionHint, LinearLayout.LayoutParams(0, -2, 1f))
             copy.addView(itemTitle, matchWrap())
             copy.addView(metaRow, matchWrap())
             row.addView(copy, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -1658,9 +2388,10 @@ class MainActivity : Activity() {
             lateinit var swipeRow: SwipeRevealLayout
             val playItem = View.OnClickListener {
                 if (!swipeRow.closeIfRevealed()) {
-                    QueueStore.save(this, displayedItems, index)
+                    val saved = queue()
+                    selectItem(item, if (ListeningPolicy.index(saved, QueuePolicy.stableKey(item)) >= 0)
+                        saved else displayedItems.toList())
                     renderItems()
-                    playTitle(item.title)
                 }
             }
             val play = mediaButton("播放 " + item.title, MediaIcon.Kind.PLAY, playItem, false)
@@ -1681,7 +2412,7 @@ class MainActivity : Activity() {
             row.setOnLongClickListener(manageItem)
             play.setOnLongClickListener(manageItem)
             val ignore: Button = compactButton(
-                if (ignored) "取消忽略" else "忽略",
+                if (ignored) "恢复收听" else "不听这讲",
                 { setItemIgnored(item, !ignored) },
                 false,
             )
@@ -1689,7 +2420,7 @@ class MainActivity : Activity() {
             ignore.setPadding(0, 0, 0, 0)
             ignore.setTextColor(ORANGE)
             ignore.setBackgroundTintList(ColorStateList.valueOf(SOFT_ORANGE))
-            ignore.setContentDescription((if (ignored) "取消忽略 " else "忽略 ") + item.title)
+            ignore.setContentDescription((if (ignored) "恢复收听 " else "不听这讲 ") + item.title)
             swipeRow = SwipeRevealLayout(
                 this,
                 row,
@@ -1705,7 +2436,7 @@ class MainActivity : Activity() {
                 override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
                     super.onInitializeAccessibilityNodeInfo(host, info)
                     info.addAction(AccessibilityNodeInfo.AccessibilityAction(
-                        R.id.item_ignore_action, if (ignored) "取消忽略" else "忽略",
+                        R.id.item_ignore_action, if (ignored) "恢复收听" else "不听这讲",
                     ))
                 }
 
@@ -1717,11 +2448,11 @@ class MainActivity : Activity() {
                     return super.performAccessibilityAction(host, action, args)
                 }
             })
-            episodeRows.add(row)
+
             if (group != null)
                 group!!.addView(
                     swipeRow,
-                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(84)),
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
                 )
             val nextSameCourse: Boolean =
                 (i < displayedItems.size - 1 &&
@@ -1737,18 +2468,17 @@ class MainActivity : Activity() {
                 group!!.addView(divider, dividerParams)
             }
         }
-        primaryAction!!.setEnabled(true)
-        primaryAction!!.setText("连续播放  ·  " + displayedItems.size + " 条")
+        updatePrimary()
     }
 
     private fun showPlaybackQueue(initiallyManaging: Boolean = false) {
-        if (displayedItems.isEmpty() && removedQueueKeys().isEmpty()) {
+        if (queue().isEmpty() && removedQueueKeys().isEmpty()) {
             Toast.makeText(this, "播放队列还是空的，请先刷新", Toast.LENGTH_SHORT).show()
             return
         }
         val dialog: Dialog = Dialog(this)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
-        val workingQueue: ArrayList<RedPacketItem> = ArrayList<RedPacketItem>(displayedItems)
+        val workingQueue: ArrayList<RedPacketItem> = ArrayList(queue())
         dialog.setContentView(buildPlaybackQueueSheet(dialog, workingQueue, initiallyManaging))
         dialog.setCanceledOnTouchOutside(true)
         dialog.show()
@@ -1810,7 +2540,7 @@ class MainActivity : Activity() {
                     { v ->
                         adapterHolder[0]?.persistIfChanged()
                         val updated: ArrayList<RedPacketItem> =
-                            ArrayList<RedPacketItem>(displayedItems)
+                            ArrayList(queue())
                         dialog.setContentView(buildPlaybackQueueSheet(dialog, updated, false))
                     },
                     false,
@@ -1971,6 +2701,11 @@ class MainActivity : Activity() {
                 compactButton(
                     "恢复已移除的内容（" + removedCount + "）",
                     { v ->
+                        if (request.pinned) {
+                            val restored = ListeningPolicy.restore(queue(), allItems, removedQueueKeys())
+                            val current = ListeningPolicy.index(restored, request.key)
+                            if (current >= 0) QueueStore.save(this, restored, current)
+                        }
                         getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
                             .edit()
                             .remove("removed_queue_keys")
@@ -1979,7 +2714,7 @@ class MainActivity : Activity() {
                         dialog.setContentView(
                             buildPlaybackQueueSheet(
                                 dialog,
-                                ArrayList<RedPacketItem>(displayedItems),
+                                ArrayList(queue()),
                                 managing,
                             )
                         )
@@ -1998,7 +2733,6 @@ class MainActivity : Activity() {
         private val items: ArrayList<RedPacketItem>,
         private val managing: Boolean,
     ) : RecyclerView.Adapter<QueueAdapter.QueueHolder>() {
-        private val current: RedPacketItem? = QueueStore.current(this@MainActivity)
         private var dragHelper: ItemTouchHelper? = null
         private var changed: Boolean = false
 
@@ -2031,8 +2765,7 @@ class MainActivity : Activity() {
         }
 
         private fun isCurrent(item: RedPacketItem): Boolean {
-            return if (actualMediaTitle.isBlank()) current != null && current!!.id == item.id
-            else actualMediaTitle == item.title
+            return request.key == QueuePolicy.stableKey(item)
         }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): QueueHolder {
@@ -2119,8 +2852,8 @@ class MainActivity : Activity() {
                 if (selected) Typeface.BOLD else Typeface.NORMAL,
             )
             holder.meta.setText(
-                ((if (item.course.isBlank()) "未识别课程" else item.course) +
-                    (if (QueuePolicy.stableKey(item) in ignoredItemKeys()) "  ·  已忽略" else "") +
+                (expiry(item) + "  ·  " + (if (item.course.isBlank()) "未识别课程" else item.course) +
+                    (if (QueuePolicy.stableKey(item) in ignoredItemKeys()) "  ·  不听" else "") +
                     (if (selected) "  ·  当前条目" else ""))
             )
             holder.meta.setTextColor(if (selected) ORANGE else MUTED)
@@ -2133,7 +2866,7 @@ class MainActivity : Activity() {
                 persistIfChanged()
                 removeQueueItem(items.get(index))
                 dialog.setContentView(
-                    buildPlaybackQueueSheet(dialog, ArrayList<RedPacketItem>(displayedItems), true)
+                    buildPlaybackQueueSheet(dialog, ArrayList(queue()), true)
                 )
             })
             holder.handle.setContentDescription("按住拖动 " + item.title)
@@ -2155,9 +2888,9 @@ class MainActivity : Activity() {
                     { v ->
                         val index: Int = holder.getBindingAdapterPosition()
                         if (index == RecyclerView.NO_POSITION) return@setOnClickListener
-                        QueueStore.save(this@MainActivity, displayedItems, index)
+                        val item = items[index]
                         dialog.dismiss()
-                        playTitle(items.get(index).title)
+                        selectItem(item, queue())
                     }
             )
         }
@@ -2191,11 +2924,29 @@ class MainActivity : Activity() {
             .putBoolean("item_actions_discovered", true).apply()
     }
 
+    private fun loadPinnedCourses(): List<String> {
+        val raw =
+            getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
+                .getString("pinned_courses", "[]")
+        return SortAndFilterPolicy.decodePinnedCourses(raw)
+    }
+
+    private fun togglePinnedCourse(course: String) {
+        val updated = SortAndFilterPolicy.togglePinnedCourse(pinnedCourses, course)
+        if (updated == pinnedCourses) return
+        pinnedCourses = updated
+        getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
+            .edit()
+            .putString("pinned_courses", SortAndFilterPolicy.encodePinnedCourses(updated))
+            .apply()
+        applyFilters()
+    }
+
     private fun showItemActions(anchor: View, item: RedPacketItem) {
         markItemActionsDiscovered()
         val ignored = QueuePolicy.stableKey(item) in ignoredItemKeys()
         PopupMenu(this, anchor).apply {
-            menu.add(if (ignored) "取消忽略" else "忽略").setOnMenuItemClickListener {
+            menu.add(if (ignored) "恢复收听" else "不听这讲").setOnMenuItemClickListener {
                 setItemIgnored(item, !ignored)
                 true
             }
@@ -2203,109 +2954,241 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showIgnoreFeedback(item: RedPacketItem, ignored: Boolean) {
+    private fun showIgnoreFeedback(
+        item: RedPacketItem,
+        ignored: Boolean,
+        undoSnapshot: DismissUndoSnapshot? = null,
+    ) {
         val bar = ignoreFeedback ?: return
         handler.removeCallbacks(hideIgnoreFeedback)
+        dismissUndoSnapshot = undoSnapshot
         bar.removeAllViews()
+        val message = text(if (ignored) "已标记不听" else "已恢复收听", 13, Color.WHITE, Typeface.NORMAL).apply {
+            textSize = 13.5f
+            typeface = MEDIUM_TYPEFACE
+            setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
+        }
         bar.addView(
-            text(if (ignored) "已忽略" else "已取消忽略", 14, INK, Typeface.NORMAL),
+            message,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
         )
-        val undo = compactButton("撤销", {
-            handler.removeCallbacks(hideIgnoreFeedback)
-            bar.visibility = View.GONE
-            setItemIgnored(item, !ignored, allowUndo = false)
-        }, false)
-        undo.setBackgroundTintList(ColorStateList.valueOf(Color.TRANSPARENT))
-        bar.addView(undo, LinearLayout.LayoutParams(dp(72), dp(48)))
+        val undo = TextView(this).apply {
+            text = "撤销"
+            textSize = 13.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(UNDO_ACCENT_ORANGE)
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = RippleDrawable(
+                ColorStateList.valueOf(0x33ffffff),
+                null,
+                roundRect(Color.WHITE, 8),
+            )
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                handler.removeCallbacks(hideIgnoreFeedback)
+                bar.visibility = View.GONE
+                val snapshot = dismissUndoSnapshot
+                dismissUndoSnapshot = null
+                if (ignored && snapshot != null && snapshot.touchedPlayer) {
+                    undoDismissWithPlayerRestore(snapshot)
+                } else {
+                    setItemIgnored(item, !ignored, allowUndo = false)
+                }
+            }
+        }
+        bar.addView(
+            undo,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
         bar.visibility = View.VISIBLE
-        val accessibility = getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
-        val timeout = if (Build.VERSION.SDK_INT >= 29) accessibility.getRecommendedTimeoutMillis(
-            8_000, AccessibilityManager.FLAG_CONTENT_TEXT or AccessibilityManager.FLAG_CONTENT_CONTROLS,
-        ) else 8_000
-        handler.postDelayed(hideIgnoreFeedback, timeout.toLong())
+        handler.postDelayed(hideIgnoreFeedback, UNDO_TOAST_DURATION_MS)
     }
 
-    private fun setItemIgnored(item: RedPacketItem, ignored: Boolean, allowUndo: Boolean = true) {
-        if ((QueuePolicy.stableKey(item) in ignoredItemKeys()) == ignored) return
-        if (ignored && hideIgnoredFilter?.isChecked == true) {
-            removeQueueItem(item, ignore = true)
-            if (allowUndo) showIgnoreFeedback(item, ignored)
-            return
-        }
+    private fun dismissCurrentFromPlayer() {
+        val target = currentPlayerItem() ?: return
+        dismissItemAndAdvance(target)
+    }
+
+    private fun dismissItemAndAdvance(target: RedPacketItem, allowUndo: Boolean = true) {
+        val targetKey = QueuePolicy.stableKey(target)
+        val baseQueue = queue().ifEmpty { displayedItems.toList() }
+        val activeQueue =
+            if (ListeningPolicy.index(baseQueue, targetKey) >= 0) baseQueue
+            else if (ListeningPolicy.index(displayedItems, targetKey) >= 0) displayedItems.toList()
+            else baseQueue
+        val previousIndex = ListeningPolicy.index(activeQueue, targetKey).coerceAtLeast(0)
+        val controller = dedaoController()
+        val liveTitle = liveOfficialTitle()
+        val pbState = controller?.playbackState?.state
+        val sessionPlaying = pbState == PlaybackState.STATE_PLAYING
+        val isPlayingNow =
+            liveTitle == target.title &&
+                (if (SystemClock.elapsedRealtime() - lastToggleAt < 800L) optimisticPlaying else sessionPlaying)
+        val wasActiveQueue = request.active
+        val previousEvicted = evictedPreviewTitle
+
         val keys = ignoredItemKeys()
-        if (ignored) keys.add(QueuePolicy.stableKey(item))
-        else keys.remove(QueuePolicy.stableKey(item))
+        keys.add(targetKey)
+        getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
+            .edit()
+            .putStringSet("ignored_item_keys", keys)
+            .apply()
+
+        val plan = ListeningPolicy.planDismissCurrent(
+            queue = activeQueue,
+            currentKey = targetKey,
+            ignoredKeys = keys,
+            isPlaying = isPlayingNow,
+        )
+        val snapshot = DismissUndoSnapshot(
+            item = target,
+            previousQueue = activeQueue,
+            previousIndex = previousIndex,
+            wasPlaying = isPlayingNow,
+            wasActiveQueue = wasActiveQueue,
+            previousEvictedTitle = previousEvicted,
+            touchedPlayer = true,
+        )
+        cancelPendingPlaybackSwitch()
+        when (plan.action) {
+            ListeningPolicy.DismissAction.PLAY_NEXT -> {
+                val next = plan.nextItem
+                if (next != null) {
+                    selectItem(next, plan.updatedQueue, 1, wasActiveQueue)
+                }
+            }
+            ListeningPolicy.DismissAction.PREVIEW_NEXT -> {
+                evictedPreviewTitle =
+                    evictedPreviewTitle.ifBlank { liveTitle.ifBlank { target.title } }
+                QueueStore.save(this, plan.updatedQueue, plan.nextIndex.coerceAtLeast(0))
+                clearCompanionQueuePlaybackState()
+                PlaybackGuardService.stop(this)
+            }
+            ListeningPolicy.DismissAction.STOP_AND_CLEAR -> {
+                if (isPlayingNow) applyPlaybackState(false)
+                evictedPreviewTitle =
+                    evictedPreviewTitle.ifBlank { liveTitle.ifBlank { target.title } }
+                QueueStore.save(this, emptyList(), 0)
+                clearCompanionQueuePlaybackState()
+                PlaybackGuardService.stop(this)
+            }
+        }
+        applyFilters()
+        updateNowPlaying()
+        if (allowUndo) showIgnoreFeedback(target, ignored = true, undoSnapshot = snapshot)
+    }
+
+    private fun clearCompanionQueuePlaybackState() {
+        getSharedPreferences("page_probe", MODE_PRIVATE).edit()
+            .putBoolean("companion_queue_active", false)
+            .putBoolean("companion_queue_suspended", false)
+            .remove("request_key")
+            .remove("confirmed_key")
+            .remove("request_retry")
+            .remove("companion_owned_title")
+            .remove("companion_resume_title")
+            .remove("evidence_seq")
+            .apply()
+    }
+
+    private fun undoDismissWithPlayerRestore(snapshot: DismissUndoSnapshot) {
+        val keys = ignoredItemKeys()
+        keys.remove(QueuePolicy.stableKey(snapshot.item))
         getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
             .edit()
             .putStringSet("ignored_item_keys", keys)
             .apply()
         applyFilters()
+        val restoreQueue =
+            if (snapshot.previousQueue.isNotEmpty() &&
+                ListeningPolicy.index(snapshot.previousQueue, QueuePolicy.stableKey(snapshot.item)) >= 0
+            ) {
+                snapshot.previousQueue
+            } else {
+                displayedItems.toList()
+            }
+        val restoreIndex = ListeningPolicy.index(restoreQueue, QueuePolicy.stableKey(snapshot.item))
+        if (restoreIndex >= 0) {
+            if (snapshot.wasPlaying) {
+                evictedPreviewTitle = ""
+                selectItem(snapshot.item, restoreQueue, 0, snapshot.wasActiveQueue)
+            } else {
+                evictedPreviewTitle = snapshot.previousEvictedTitle
+                QueueStore.save(this, restoreQueue, restoreIndex)
+            }
+        }
+        updateNowPlaying()
+    }
+
+    private fun setItemIgnored(item: RedPacketItem, ignored: Boolean, allowUndo: Boolean = true) {
+        val itemKey = QueuePolicy.stableKey(item)
+        if ((itemKey in ignoredItemKeys()) == ignored) return
+        val currentItem = currentPlayerItem()
+        if (ignored && hideIgnored && currentItem != null && QueuePolicy.stableKey(currentItem) == itemKey) {
+            dismissItemAndAdvance(item, allowUndo = allowUndo)
+            return
+        }
+        if (ignored && hideIgnored &&
+            ListeningPolicy.index(queue(), itemKey) >= 0) {
+            removeQueueItem(item, ignore = true)
+            if (allowUndo) showIgnoreFeedback(item, ignored)
+            return
+        }
+        if (!ignored && request.pinned && hideIgnored) {
+            val restored = ListeningPolicy.restore(queue(), listOf(item), setOf(itemKey))
+            val current = ListeningPolicy.index(restored, request.key)
+            if (current >= 0) QueueStore.save(this, restored, current)
+        }
+        val keys = ignoredItemKeys()
+        if (ignored) keys.add(itemKey)
+        else keys.remove(itemKey)
+        getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
+            .edit()
+            .putStringSet("ignored_item_keys", keys)
+            .apply()
+        applyFilters()
+        updateNowPlaying()
         if (allowUndo) showIgnoreFeedback(item, ignored)
     }
 
     private fun removeQueueItem(removed: RedPacketItem, ignore: Boolean = false) {
-        var removedIndex: Int = -1
-        for (i: Int in displayedItems.indices) {
-            if (QueuePolicy.stableKey(removed) == QueuePolicy.stableKey(displayedItems.get(i))) {
-                removedIndex = i
-                break
-            }
-        }
+        val items = queue()
+        val removedIndex = ListeningPolicy.index(items, QueuePolicy.stableKey(removed))
         if (removedIndex < 0) return
-        val controller: MediaController? = dedaoController()
-        val state: PlaybackState? =
-            if (controller == null) null else controller!!.getPlaybackState()
-        val playing: Boolean = state != null && state!!.getState() == PlaybackState.STATE_PLAYING
-        val liveTitle: String = liveOfficialTitle()
-        var currentIndex: Int = displayedIndexForTitle(liveTitle)
-        if (currentIndex < 0) {
-            val current: RedPacketItem? = QueueStore.current(this)
-            currentIndex = if (current == null) 0 else displayedIndexForTitle(current!!.title)
-        }
-        val nextIndex: Int =
-            QueuePolicy.indexAfterRemoval(currentIndex, removedIndex, displayedItems.size)
-        val probe: android.content.SharedPreferences =
-            getSharedPreferences("page_probe", Context.MODE_PRIVATE)
-        val active: Boolean = probe.getBoolean("companion_queue_active", false)
-        val removesPlaying: Boolean = removed.title == liveTitle
-        val removesPending: Boolean =
-            removed.title == probe.getString("direct_open_target_title", "")
-        if (removesPlaying || removesPending) {
-            cancelPendingPlaybackSwitch()
-            probe.edit().remove("direct_open_target_title").apply()
-        }
+        val currentIndex = ListeningPolicy.index(items, request.key)
+        val nextIndex = QueuePolicy.indexAfterRemoval(currentIndex.coerceAtLeast(0), removedIndex, items.size)
+        val remaining = items.filterIndexed { index, _ -> index != removedIndex }
+        val removingCurrent = currentIndex == removedIndex
+        val playing = liveOfficialTitle() == removed.title &&
+            dedaoController()?.playbackState?.state == PlaybackState.STATE_PLAYING
+        val active = request.active
         val removedKeys: MutableSet<String> = if (ignore) ignoredItemKeys() else removedQueueKeys()
         removedKeys.add(QueuePolicy.stableKey(removed))
         getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
             .edit()
             .putStringSet(if (ignore) "ignored_item_keys" else "removed_queue_keys", removedKeys)
             .apply()
-        applyFilters()
-        QueueStore.save(this, displayedItems, Math.max(0, nextIndex))
-        if (displayedItems.isEmpty()) {
+        if (request.pinned) QueueStore.save(this, remaining, nextIndex.coerceAtLeast(0))
+        if (removingCurrent) {
             cancelPendingPlaybackSwitch()
-            probe
-                .edit()
-                .remove("direct_open_target_title")
-                .putBoolean("companion_queue_active", false)
-                .putBoolean("companion_queue_suspended", false)
-                .apply()
-            if (removesPlaying) applyPlaybackState(false)
-            PlaybackGuardService.stop(this)
-        } else if (removesPlaying) {
-            if (playing) {
-                // Removing the last item must not unexpectedly replay the preceding item.
-                if (removedIndex < displayedItems.size) {
-                    playDirect(displayedItems.get(nextIndex), 1, active)
-                } else {
-                    suspendContinuousQueue()
-                    applyPlaybackState(false)
-                }
+            if (playing && removedIndex in remaining.indices) {
+                selectItem(remaining[removedIndex], remaining, 1, active)
             } else {
-                suspendContinuousQueue()
+                if (playing) applyPlaybackState(false)
+                getSharedPreferences("page_probe", MODE_PRIVATE).edit()
+                    .putBoolean("companion_queue_active", false).putBoolean("companion_queue_suspended", false)
+                    .remove("request_key").remove("confirmed_key").remove("request_retry")
+                    .remove("companion_owned_title").remove("companion_resume_title").remove("evidence_seq").apply()
+                PlaybackGuardService.stop(this)
             }
         }
+        applyFilters()
         updateNowPlaying()
         if (!ignore) Toast.makeText(
             this, "已移出播放列表，可在列表底部恢复", Toast.LENGTH_SHORT,
@@ -2315,9 +3198,15 @@ class MainActivity : Activity() {
     private fun persistEditedQueueOrder(reorderedVisibleItems: List<RedPacketItem>?) {
         if (reorderedVisibleItems == null || reorderedVisibleItems!!.isEmpty()) return
         val baseOrder: List<RedPacketItem> =
-            QueuePolicy.apply(allItems, "全部课程", false, sortOrder!!.getSelectedItemPosition() != 1)
+            SortAndFilterPolicy.sort(
+                items = allItems,
+                sortOrder = currentSortOrder,
+                customOrderKeys = loadCustomQueueOrder(),
+                pinnedCourses = pinnedCourses.toSet(),
+                remainingDays = ::remaining,
+            )
         val globalOrder: ArrayList<String> = ArrayList<String>()
-        if (sortOrder!!.getSelectedItemPosition() == 2) {
+        if (currentSortOrder == SortAndFilterPolicy.SORT_CUSTOM) {
             globalOrder.addAll(loadCustomQueueOrder())
         }
         val available: LinkedHashSet<String> = LinkedHashSet<String>()
@@ -2329,37 +3218,51 @@ class MainActivity : Activity() {
         for (item: RedPacketItem in reorderedVisibleItems!!) {
             reorderedKeys.add(QueuePolicy.stableKey(item))
         }
+        if (request.pinned) {
+            val currentIndex = ListeningPolicy.index(reorderedVisibleItems, request.key)
+            if (currentIndex < 0) return
+            QueueStore.save(this, reorderedVisibleItems, currentIndex)
+        }
         saveCustomQueueOrder(QueuePolicy.mergeVisibleOrder(globalOrder, reorderedKeys))
+        currentSortOrder = SortAndFilterPolicy.SORT_CUSTOM
         getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
             .edit()
-            .putInt("sort_order", 2)
+            .putInt("sort_order", SortAndFilterPolicy.SORT_CUSTOM)
+            .putBoolean("sort_order_v2_migrated", true)
             .apply()
-        sortOrder!!.setSelection(2)
         applyFilters()
     }
 
     private fun loadCustomQueueOrder(): List<String> {
-        val result: ArrayList<String> = ArrayList<String>()
-        val raw: String? =
+        val raw: String =
             getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
                 .getString("custom_queue_order", "[]")
+                .orEmpty()
+        if (cachedCustomOrderRaw === raw || cachedCustomOrderRaw == raw) {
+            return cachedCustomOrder
+        }
+        val result: ArrayList<String> = ArrayList<String>()
         try {
-            val values: JSONArray = JSONArray(if (raw == null) "[]" else raw)
+            val values: JSONArray = JSONArray(raw.ifEmpty { "[]" })
             for (i: Int in 0 until values.length()) {
                 val key: String = values.optString(i, "")
                 if (!key.isBlank() && !result.contains(key)) result.add(key)
             }
         } catch (ignored: Exception) {}
-
+        cachedCustomOrderRaw = raw
+        cachedCustomOrder = result
         return result
     }
 
     private fun saveCustomQueueOrder(order: List<String>) {
         val values: JSONArray = JSONArray()
         for (key: String in order) values.put(key)
+        val encoded = values.toString()
+        cachedCustomOrderRaw = encoded
+        cachedCustomOrder = order.toList()
         getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
             .edit()
-            .putString("custom_queue_order", values.toString())
+            .putString("custom_queue_order", encoded)
             .apply()
     }
 
@@ -2572,7 +3475,7 @@ class MainActivity : Activity() {
             .putString("scan_source", "bridge_failed")
             .putString("scan_status", status)
             .putLong("scan_finished_at", System.currentTimeMillis())
-            .commit()
+            .apply()
         BridgeKeepAliveService.stop(this)
         DiagnosticReport.mark(this, "scan_recovered", "last=" + stage)
     }
@@ -2646,19 +3549,27 @@ class MainActivity : Activity() {
         return view
     }
 
-    private fun spinner(values: Array<String>): Spinner {
-        val spinner: Spinner = Spinner(this)
-        spinner.setAdapter(adapter(values.toList()))
-        spinner.setPadding(dp(8), 0, dp(8), 0)
-        spinner.setBackground(roundRect(Color.WHITE, 12, LINE))
-        return spinner
-    }
+    private fun capsuleRipple(fill: Int, stroke: Int, radiusDp: Int): RippleDrawable =
+        RippleDrawable(
+            ColorStateList.valueOf(0x14000000),
+            roundRect(fill, radiusDp, stroke),
+            roundRect(Color.WHITE, radiusDp),
+        )
 
-    private fun adapter(values: List<String>): ArrayAdapter<String> {
-        val adapter: ArrayAdapter<String> =
-            ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, values)
-        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-        return adapter
+    private class MaxHeightScrollView(
+        context: Context,
+        private val maxHeightPx: Int,
+    ) : ScrollView(context) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val mode = MeasureSpec.getMode(heightMeasureSpec)
+            val size = MeasureSpec.getSize(heightMeasureSpec)
+            val targetHeight =
+                if (mode == MeasureSpec.UNSPECIFIED) maxHeightPx else Math.min(size, maxHeightPx)
+            super.onMeasure(
+                widthMeasureSpec,
+                MeasureSpec.makeMeasureSpec(targetHeight, MeasureSpec.AT_MOST),
+            )
+        }
     }
 
     private fun roundRect(fill: Int, radiusDp: Int): GradientDrawable {
@@ -2772,7 +3683,7 @@ class MainActivity : Activity() {
         if (!externalAction && !autoSyncStarted) {
             val finishedAt: Long =
                 getSharedPreferences("page_probe", Context.MODE_PRIVATE)
-                    .getLong("scan_finished_at", 0L)
+                    .getLong("scan_success_at", 0L)
             if (
                 finishedAt == 0L || System.currentTimeMillis() - finishedAt > AUTO_REFRESH_AFTER_MS
             ) {
@@ -2796,6 +3707,16 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        fun onRequestStopped() {
+            val activity = visibleActivity.get() ?: return
+            ++activity.directSkipGeneration
+            ++activity.toggleGeneration
+            ++activity.monitorWaitGeneration
+            activity.pendingContinuousStart = false
+            activity.switchingToTitle = ""
+            activity.setTransportEnabled(true)
+        }
+
         fun onExternalPlaybackSelected() {
             val activity = visibleActivity.get() ?: return
             ++activity.toggleGeneration
@@ -2807,12 +3728,30 @@ class MainActivity : Activity() {
         private var visibleActivity: WeakReference<MainActivity> = WeakReference<MainActivity>(null)
         private val ORANGE: Int = Color.rgb(255, 106, 42)
         private val INK: Int = Color.rgb(29, 31, 36)
+        private val SUMMARY_INK: Int = Color.rgb(75, 79, 88)
         private val MUTED: Int = Color.rgb(112, 116, 126)
         private val PAGE: Int = Color.rgb(250, 250, 250)
         private val SOFT_ORANGE: Int = Color.rgb(255, 247, 242)
+        private val ACTIVE_ORANGE_BG: Int = Color.rgb(255, 243, 236)
+        private val SHEET_SELECTED_BG: Int = 0xFFFFF4ED.toInt()
+        private val SHEET_OPTION_BG: Int = 0xFFF8F9FA.toInt()
+        private val ACTIVE_ORANGE_BORDER: Int = Color.rgb(255, 184, 153)
+        private val ACTIVE_SUBTITLE: Int = Color.rgb(168, 92, 58)
+        private val CHIP_ORANGE_BG: Int = Color.rgb(255, 242, 234)
+        private val URGENT_OFF_BORDER: Int = Color.rgb(255, 214, 194)
+        private val CHIP_GRAY_BG: Int = Color.rgb(241, 242, 244)
+        private val CHIP_GRAY_BORDER: Int = Color.rgb(226, 228, 232)
+        private val BADGE_ORANGE_BG: Int = Color.rgb(255, 228, 212)
+        private val BADGE_GRAY_BG: Int = Color.rgb(242, 243, 245)
+        private val UNDO_BAR_DARK_BG: Int = Color.argb(238, 34, 37, 44)
+        private val UNDO_ACCENT_ORANGE: Int = Color.rgb(255, 148, 88)
+        private val HANDLE_GRAY: Int = Color.rgb(220, 223, 228)
         private val LINE: Int = Color.rgb(232, 233, 236)
+        private val MEDIUM_TYPEFACE: Typeface =
+            Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        private val UNDO_TOAST_DURATION_MS: Long = 3_000L
         private val AUTO_REFRESH_AFTER_MS: Long = 10 * 60 * 1_000L
-        private val BRIDGE_SCAN_TIMEOUT_MS: Long = 40_000L
+        private val BRIDGE_SCAN_TIMEOUT_MS: Long = 55_000L
 
         fun captureCurrentScreen(): Bitmap? {
             val activity: MainActivity? = visibleActivity.get()

@@ -20,8 +20,10 @@ object PlaybackOwnershipPolicy {
         previous: String,
         actual: String,
         targetSeen: Boolean = false,
+        retry: Boolean = false,
     ): Boolean {
         if (actual.isBlank()) return false // Loading metadata is not a new selection.
+        if (retry && !targetSeen && previous == actual) return false
         if (pending.isNotBlank()) return actual != pending && (targetSeen || actual != previous)
         return owned.isNotBlank() && actual != owned
     }

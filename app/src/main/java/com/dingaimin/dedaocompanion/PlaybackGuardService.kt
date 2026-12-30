@@ -22,6 +22,7 @@ class PlaybackGuardService : Service() {
     private val watchdog: Runnable = Runnable({ this.runWatchdog() })
     private var wakeLock: PowerManager.WakeLock? = null
     private var wakeLockAcquiredAt: Long = 0
+    private var failed = false
     private var armedUntil: Long = 0
 
     public override fun onCreate() {
@@ -35,12 +36,20 @@ class PlaybackGuardService : Service() {
             channel.setShowBadge(false)
             manager!!.createNotificationChannel(channel)
         }
-        startForeground(NOTIFICATION_ID, notification("正在监控播放进度 · 请允许后台运行"))
+        try {
+            startForeground(NOTIFICATION_ID, notification("正在监控播放进度 · 请允许后台运行"))
+        } catch (error: RuntimeException) {
+            failed = true
+            fail(this, error)
+            stopSelf()
+            return
+        }
         armedUntil = SystemClock.elapsedRealtime() + ARM_WINDOW_MS
         record(this, "active")
     }
 
     public override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (failed) return START_NOT_STICKY
         if (intent != null && ACTION_ARM == intent!!.getAction()) {
             armedUntil = SystemClock.elapsedRealtime() + ARM_WINDOW_MS
         }
@@ -63,6 +72,19 @@ class PlaybackGuardService : Service() {
         if (!queueActive && !armed) {
             stopSelf()
             return
+        }
+        if (queueActive) {
+            DedaoSessionListener.checkSessions()
+            val request = PlaybackRequest(this)
+            if (!request.active) {
+                stopSelf()
+                return
+            }
+            request.guardLoss()?.let {
+                request.suspendForRetry(it)
+                stopSelf()
+                return
+            }
         }
         acquireWakeLock()
         DedaoSessionListener.ensureConnected(this)
@@ -123,7 +145,7 @@ class PlaybackGuardService : Service() {
         handler.removeCallbacks(watchdog)
         if (wakeLock != null && wakeLock!!.isHeld()) wakeLock!!.release()
         wakeLock = null
-        record(this, "stopped")
+        if (!failed) record(this, "stopped")
         super.onDestroy()
     }
 
@@ -133,11 +155,19 @@ class PlaybackGuardService : Service() {
 
     companion object {
         private val CHANNEL_ID: String = "continuous_playback"
-        private val NOTIFICATION_ID: Int = 2102
+        private val NOTIFICATION_ID: Int = 2103
         private val ACTION_ARM: String = "arm"
         private val ACTION_PULSE: String = "pulse"
         private val ARM_WINDOW_MS: Long = 30_000L
         private val WAKE_LOCK_WINDOW_MS: Long = 30 * 60_000L
+
+        private fun fail(context: Context, error: Exception) {
+            val request = PlaybackRequest(context)
+            if (request.active) request.suspendForRetry("后台守护启动失败，请重试")
+            record(context, "failed:" + error.javaClass.simpleName)
+            context.getSharedPreferences("page_probe", Context.MODE_PRIVATE).edit()
+                .putString("guard_error", "后台守护启动失败，请检查后台权限").apply()
+        }
 
         fun start(context: Context?): Boolean {
             if (context == null) return false
@@ -145,10 +175,11 @@ class PlaybackGuardService : Service() {
                 val intent: Intent = Intent(context, PlaybackGuardService::class.java)
                 intent.setAction(ACTION_ARM)
                 context!!.startForegroundService(intent)
-                record(context!!, "requested")
+                context.getSharedPreferences("page_probe", Context.MODE_PRIVATE).edit().remove("guard_error").apply()
+                record(context, "requested")
                 return true
             } catch (error: Exception) {
-                record(context!!, "failed:" + error.javaClass.getSimpleName())
+                fail(context, error)
                 return false
             }
         }
