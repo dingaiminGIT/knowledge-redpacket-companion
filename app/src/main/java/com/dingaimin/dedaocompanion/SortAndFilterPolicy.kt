@@ -7,6 +7,31 @@ object SortAndFilterPolicy {
 
     const val ALL_COURSES = "全部课程"
 
+    enum class ListTab(val label: String) {
+        PENDING("待听"),
+        URGENT("今明"),
+        COMPLETED("已学"),
+        DISMISSED("不听"),
+    }
+
+    data class TabCounts(
+        val pending: Int,
+        val urgent: Int,
+        val completed: Int,
+        val dismissed: Int,
+    ) {
+        val totalValid: Int
+            get() = pending + completed + dismissed
+
+        fun countFor(tab: ListTab): Int =
+            when (tab) {
+                ListTab.PENDING -> pending
+                ListTab.URGENT -> urgent
+                ListTab.COMPLETED -> completed
+                ListTab.DISMISSED -> dismissed
+            }
+    }
+
     data class SortOption(
         val id: Int,
         val title: String,
@@ -54,28 +79,81 @@ object SortAndFilterPolicy {
     }
 
     /**
-     * Effective playable item pool before course filtering:
-     * applies hideCompleted, hideIgnored, optional urgentOnly (today/tomorrow),
-     * non-expired check, and removedKeys exclusion.
+     * Valid non-expired items not in removedKeys.
      */
-    fun filterEligiblePool(
+    private fun validNonExpired(
         source: List<RedPacketItem>?,
-        hideCompleted: Boolean,
-        hideIgnored: Boolean,
-        ignoredKeys: Set<String>,
         removedKeys: Set<String>,
-        urgentOnly: Boolean = false,
         remainingDays: (RedPacketItem) -> Long?,
     ): List<RedPacketItem> =
         source.orEmpty().filter { item ->
             val key = QueuePolicy.stableKey(item)
             val days = remainingDays(item)
-            (!hideCompleted || !item.completed) &&
-                (!hideIgnored || key !in ignoredKeys) &&
-                key !in removedKeys &&
-                (days == null || days >= 0L) &&
-                (!urgentOnly || (days != null && days in 0L..1L))
+            key !in removedKeys && (days == null || days >= 0L)
         }
+
+    /**
+     * Count all 4 positive views across ALL valid non-expired items (independent of course filter):
+     * - PENDING: !completed && key !in ignoredKeys
+     * - URGENT: subset of PENDING with remainingDays in 0L..1L
+     * - COMPLETED: completed && key !in ignoredKeys
+     * - DISMISSED: key in ignoredKeys
+     */
+    fun countTabs(
+        source: List<RedPacketItem>?,
+        ignoredKeys: Set<String>,
+        removedKeys: Set<String> = emptySet(),
+        remainingDays: (RedPacketItem) -> Long?,
+    ): TabCounts {
+        var pending = 0
+        var urgent = 0
+        var completed = 0
+        var dismissed = 0
+        for (item in validNonExpired(source, removedKeys, remainingDays)) {
+            val key = QueuePolicy.stableKey(item)
+            when {
+                key in ignoredKeys -> dismissed++
+                item.completed -> completed++
+                else -> {
+                    pending++
+                    val days = remainingDays(item)
+                    if (days != null && days in 0L..1L) urgent++
+                }
+            }
+        }
+        return TabCounts(
+            pending = pending,
+            urgent = urgent,
+            completed = completed,
+            dismissed = dismissed,
+        )
+    }
+
+    /**
+     * Filter valid non-expired items into the selected positive view before course filtering.
+     */
+    fun filterByTab(
+        source: List<RedPacketItem>?,
+        tab: ListTab,
+        ignoredKeys: Set<String>,
+        removedKeys: Set<String> = emptySet(),
+        remainingDays: (RedPacketItem) -> Long?,
+    ): List<RedPacketItem> =
+        validNonExpired(source, removedKeys, remainingDays).filter { item ->
+            val key = QueuePolicy.stableKey(item)
+            when (tab) {
+                ListTab.PENDING -> !item.completed && key !in ignoredKeys
+                ListTab.URGENT -> {
+                    val days = remainingDays(item)
+                    !item.completed && key !in ignoredKeys && days != null && days in 0L..1L
+                }
+                ListTab.COMPLETED -> item.completed && key !in ignoredKeys
+                ListTab.DISMISSED -> key in ignoredKeys
+            }
+        }
+
+    fun tabLabel(tab: ListTab, counts: TabCounts): String =
+        "${tab.label} ${counts.countFor(tab)}"
 
     fun countUrgent(
         items: List<RedPacketItem>,
@@ -339,18 +417,4 @@ object SortAndFilterPolicy {
     }
 
     fun countLabel(total: Int): String = "$total 讲"
-
-    fun urgentChipLabel(urgentCount: Int, urgentOnly: Boolean): String =
-        if (urgentOnly) "✓ 今明 $urgentCount" else "今明到期 $urgentCount"
-
-    fun summaryText(
-        displayedItems: List<RedPacketItem>,
-        remainingDays: (RedPacketItem) -> Long?,
-        syncNotice: String = "",
-    ): String {
-        val total = displayedItems.size
-        val soon = countUrgent(displayedItems, remainingDays)
-        val base = if (total == 0) "共 0 讲" else "共 $total 讲 · 今明到期 $soon"
-        return if (syncNotice.isNotBlank()) "$base · $syncNotice" else base
-    }
 }

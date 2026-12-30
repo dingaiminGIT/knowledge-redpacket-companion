@@ -114,10 +114,9 @@ class SortAndFilterPolicyTest {
         val ignored = item("ign", "课程F", claimedAt = 800L, expiresOn = "1月2日")
 
         val all = listOf(a1, a2, a3Done, b1, b2, c1, c2, d1, d2, d3, expired, ignored)
-        val eligible = SortAndFilterPolicy.filterEligiblePool(
+        val eligible = SortAndFilterPolicy.filterByTab(
             source = all,
-            hideCompleted = true,
-            hideIgnored = true,
+            tab = SortAndFilterPolicy.ListTab.PENDING,
             ignoredKeys = setOf(QueuePolicy.stableKey(ignored)),
             removedKeys = emptySet(),
             remainingDays = ::remaining,
@@ -146,66 +145,148 @@ class SortAndFilterPolicyTest {
         assertEquals(2, SortAndFilterPolicy.selectedCourseCount("课程B", snapshot))
         assertEquals(9, SortAndFilterPolicy.selectedCourseCount(SortAndFilterPolicy.ALL_COURSES, snapshot))
 
-        // When selected course drops to 0 (e.g. 课程F hidden by 隐藏不听), gracefully falls back to 全部课程.
+        // When selected course drops to 0 (e.g. 课程F is in DISMISSED), gracefully falls back to 全部课程.
         assertEquals(SortAndFilterPolicy.ALL_COURSES, SortAndFilterPolicy.resolveCourseFilter("课程F", snapshot))
         assertEquals("课程B", SortAndFilterPolicy.resolveCourseFilter("课程B", snapshot))
     }
 
     @Test
-    fun summaryTextFormatsConciseCountsAndSyncNotice() {
-        val items = listOf(
-            item("1", "课程A", 100L, "12月30日"),
-            item("2", "课程A", 200L, "12月31日"),
-            item("3", "课程B", 300L, "1月6日"),
+    fun fourPositiveTabsPartitionValidItemsAndRestoreUpdatesCountsImmediately() {
+        val pendingToday = item("p-today", "贾行家", claimedAt = 100L, expiresOn = "12月30日") // 0d
+        val pendingTomorrow = item("p-tmrw", "王路", claimedAt = 150L, expiresOn = "12月31日") // 1d
+        val pendingLater = item("p-later", "贾行家", claimedAt = 200L, expiresOn = "1月5日") // 6d
+        val pendingUnknown = item("p-unknown", "刘勃", claimedAt = 250L, expiresOn = "") // null
+        val completedToday = item("c-today", "贾行家", claimedAt = 300L, expiresOn = "12月30日", completed = true)
+        val completedLater = item("c-later", "蔡钰", claimedAt = 350L, expiresOn = "1月6日", completed = true)
+        val dismissedPendingToday = item("d-pending", "王路", claimedAt = 400L, expiresOn = "12月30日")
+        val dismissedCompletedLater = item("d-done", "蔡钰", claimedAt = 450L, expiresOn = "1月6日", completed = true)
+        val expiredPending = item("exp-p", "过期课", claimedAt = 10L, expiresOn = "12月28日")
+        val expiredCompleted = item("exp-c", "过期课", claimedAt = 20L, expiresOn = "12月29日", completed = true)
+        val expiredDismissed = item("exp-d", "过期课", claimedAt = 30L, expiresOn = "12月29日")
+        val removedPending = item("rem-p", "已移除", claimedAt = 40L, expiresOn = "1月2日")
+
+        val source = listOf(
+            pendingToday,
+            pendingTomorrow,
+            pendingLater,
+            pendingUnknown,
+            completedToday,
+            completedLater,
+            dismissedPendingToday,
+            dismissedCompletedLater,
+            expiredPending,
+            expiredCompleted,
+            expiredDismissed,
+            removedPending,
         )
-        assertEquals("共 3 讲 · 今明到期 2", SortAndFilterPolicy.summaryText(items, ::remaining))
-        assertEquals("共 3 讲 · 今明到期 2 · 部分待确认", SortAndFilterPolicy.summaryText(items, ::remaining, "部分待确认"))
-        assertEquals("共 0 讲", SortAndFilterPolicy.summaryText(emptyList(), ::remaining))
-        assertEquals("共 0 讲 · 刷新未完成", SortAndFilterPolicy.summaryText(emptyList(), ::remaining, "刷新未完成"))
-        assertEquals("3 讲", SortAndFilterPolicy.countLabel(items.size))
-        assertEquals("今明到期 2", SortAndFilterPolicy.urgentChipLabel(2, urgentOnly = false))
-        assertEquals("✓ 今明 2", SortAndFilterPolicy.urgentChipLabel(2, urgentOnly = true))
-        assertEquals("✓ 今明 0", SortAndFilterPolicy.urgentChipLabel(0, urgentOnly = true))
+        val ignoredKeys = setOf(
+            QueuePolicy.stableKey(dismissedPendingToday),
+            QueuePolicy.stableKey(dismissedCompletedLater),
+            QueuePolicy.stableKey(expiredDismissed),
+        )
+        val removedKeys = setOf(QueuePolicy.stableKey(removedPending))
+
+        val counts = SortAndFilterPolicy.countTabs(source, ignoredKeys, removedKeys, ::remaining)
+        assertEquals(4, counts.pending)
+        assertEquals(2, counts.urgent) // only pendingToday & pendingTomorrow (excludes completedToday & dismissedPendingToday)
+        assertEquals(2, counts.completed) // completedToday & completedLater (excludes dismissedCompletedLater & expired)
+        assertEquals(2, counts.dismissed) // dismissedPendingToday & dismissedCompletedLater (excludes expiredDismissed)
+        assertEquals(8, counts.totalValid)
+
+        assertEquals("待听 4", SortAndFilterPolicy.tabLabel(SortAndFilterPolicy.ListTab.PENDING, counts))
+        assertEquals("今明 2", SortAndFilterPolicy.tabLabel(SortAndFilterPolicy.ListTab.URGENT, counts))
+        assertEquals("已学 2", SortAndFilterPolicy.tabLabel(SortAndFilterPolicy.ListTab.COMPLETED, counts))
+        assertEquals("不听 2", SortAndFilterPolicy.tabLabel(SortAndFilterPolicy.ListTab.DISMISSED, counts))
+
+        assertEquals(
+            listOf("p-today", "p-tmrw", "p-later", "p-unknown"),
+            SortAndFilterPolicy.filterByTab(source, SortAndFilterPolicy.ListTab.PENDING, ignoredKeys, removedKeys, ::remaining)
+                .map { it.id },
+        )
+        assertEquals(
+            listOf("p-today", "p-tmrw"),
+            SortAndFilterPolicy.filterByTab(source, SortAndFilterPolicy.ListTab.URGENT, ignoredKeys, removedKeys, ::remaining)
+                .map { it.id },
+        )
+        assertEquals(
+            listOf("c-today", "c-later"),
+            SortAndFilterPolicy.filterByTab(source, SortAndFilterPolicy.ListTab.COMPLETED, ignoredKeys, removedKeys, ::remaining)
+                .map { it.id },
+        )
+        assertEquals(
+            listOf("d-pending", "d-done"),
+            SortAndFilterPolicy.filterByTab(source, SortAndFilterPolicy.ListTab.DISMISSED, ignoredKeys, removedKeys, ::remaining)
+                .map { it.id },
+        )
+
+        // Restoring dismissedPendingToday removes it from DISMISSED and immediately puts it back in PENDING & URGENT.
+        val afterRestorePending = ignoredKeys - QueuePolicy.stableKey(dismissedPendingToday)
+        val countsAfterRestorePending = SortAndFilterPolicy.countTabs(source, afterRestorePending, removedKeys, ::remaining)
+        assertEquals(5, countsAfterRestorePending.pending)
+        assertEquals(3, countsAfterRestorePending.urgent)
+        assertEquals(2, countsAfterRestorePending.completed)
+        assertEquals(1, countsAfterRestorePending.dismissed)
+        assertEquals(8, countsAfterRestorePending.totalValid)
+
+        // Restoring dismissedCompletedLater moves it back to COMPLETED and leaves DISMISSED at 0.
+        val afterRestoreAll = afterRestorePending - QueuePolicy.stableKey(dismissedCompletedLater)
+        val countsAfterRestoreAll = SortAndFilterPolicy.countTabs(source, afterRestoreAll, removedKeys, ::remaining)
+        assertEquals(5, countsAfterRestoreAll.pending)
+        assertEquals(3, countsAfterRestoreAll.urgent)
+        assertEquals(3, countsAfterRestoreAll.completed)
+        assertEquals(0, countsAfterRestoreAll.dismissed)
     }
 
     @Test
-    fun urgentOnlyFilterLinksCoursesCountsAndPrimaryButton() {
-        val aToday = item("a1", "贾行家", claimedAt = 100L, expiresOn = "12月30日") // 0d
-        val aLater = item("a2", "贾行家", claimedAt = 200L, expiresOn = "1月4日") // 5d
-        val bTomorrow = item("b1", "王路", claimedAt = 150L, expiresOn = "12月31日") // 1d
-        val cLater = item("c1", "蔡钰", claimedAt = 300L, expiresOn = "1月5日") // 6d
-        val dUnknown = item("d1", "刘勃", claimedAt = 400L, expiresOn = "") // null
-        val expired = item("e1", "过期课", claimedAt = 50L, expiresOn = "12月28日") // -2d
+    fun courseFilterLinksPerTabAndFallsBackWhenCourseEmptyInTargetTab() {
+        val jiaPendingToday = item("jia-1", "贾行家", claimedAt = 100L, expiresOn = "12月30日")
+        val jiaPendingLater = item("jia-2", "贾行家", claimedAt = 200L, expiresOn = "1月4日")
+        val jiaDone = item("jia-3", "贾行家", claimedAt = 250L, expiresOn = "1月5日", completed = true)
+        val wangPendingTomorrow = item("wang-1", "王路", claimedAt = 150L, expiresOn = "12月31日")
+        val caiDone = item("cai-1", "蔡钰", claimedAt = 300L, expiresOn = "1月6日", completed = true)
+        val liuDismissed = item("liu-1", "刘勃", claimedAt = 400L, expiresOn = "1月2日")
 
-        val source = listOf(aToday, aLater, bTomorrow, cLater, dUnknown, expired)
+        val source = listOf(jiaPendingToday, jiaPendingLater, jiaDone, wangPendingTomorrow, caiDone, liuDismissed)
+        val ignored = setOf(QueuePolicy.stableKey(liuDismissed))
 
-        val urgentPool = SortAndFilterPolicy.filterEligiblePool(
-            source = source,
-            hideCompleted = false,
-            hideIgnored = false,
-            ignoredKeys = emptySet(),
-            removedKeys = emptySet(),
-            urgentOnly = true,
-            remainingDays = ::remaining,
-        )
-        assertEquals(listOf("a1", "b1"), urgentPool.map { it.id })
-        assertEquals(2, SortAndFilterPolicy.countUrgent(source, ::remaining))
+        // Tab counts always reflect ALL valid non-expired items regardless of course selection.
+        val tabCounts = SortAndFilterPolicy.countTabs(source, ignored, remainingDays = ::remaining)
+        assertEquals(SortAndFilterPolicy.TabCounts(pending = 3, urgent = 2, completed = 2, dismissed = 1), tabCounts)
 
-        val urgentSnapshot = SortAndFilterPolicy.summarizeCourses(urgentPool, remainingDays = ::remaining)
-        assertEquals(2, urgentSnapshot.totalCount)
-        assertEquals(2, urgentSnapshot.totalUrgentCount)
-        assertEquals(listOf("贾行家", "王路"), urgentSnapshot.courses.map { it.course })
-        assertEquals(listOf(1, 1), urgentSnapshot.courses.map { it.count })
+        // In PENDING: 贾行家 (2), 王路 (1).
+        val pendingPool = SortAndFilterPolicy.filterByTab(source, SortAndFilterPolicy.ListTab.PENDING, ignored, remainingDays = ::remaining)
+        val pendingCourses = SortAndFilterPolicy.summarizeCourses(pendingPool, remainingDays = ::remaining)
+        assertEquals(3, pendingCourses.totalCount)
+        assertEquals(listOf("贾行家", "王路"), pendingCourses.courses.map { it.course })
+        assertEquals(listOf(2, 1), pendingCourses.courses.map { it.count })
 
-        // Selected course with no urgent items falls back to 全部课程; course with urgent item stays selected.
-        assertEquals(SortAndFilterPolicy.ALL_COURSES, SortAndFilterPolicy.resolveCourseFilter("蔡钰", urgentSnapshot))
-        assertEquals("贾行家", SortAndFilterPolicy.resolveCourseFilter("贾行家", urgentSnapshot))
+        // In URGENT: 贾行家 (1), 王路 (1). 蔡钰 is not present -> falls back to 全部课程.
+        val urgentPool = SortAndFilterPolicy.filterByTab(source, SortAndFilterPolicy.ListTab.URGENT, ignored, remainingDays = ::remaining)
+        val urgentCourses = SortAndFilterPolicy.summarizeCourses(urgentPool, remainingDays = ::remaining)
+        assertEquals(2, urgentCourses.totalCount)
+        assertEquals(listOf("贾行家", "王路"), urgentCourses.courses.map { it.course })
+        assertEquals(listOf(1, 1), urgentCourses.courses.map { it.count })
+        assertEquals("贾行家", SortAndFilterPolicy.resolveCourseFilter("贾行家", urgentCourses))
+        assertEquals(SortAndFilterPolicy.ALL_COURSES, SortAndFilterPolicy.resolveCourseFilter("蔡钰", urgentCourses))
 
-        // Primary button reflects urgent-only displayed count.
-        assertEquals(
-            ListeningPolicy.PrimaryButtonState("从头连续播放 · 2 条", true),
-            ListeningPolicy.primaryButtonState(busy = false, displayedCount = urgentPool.size, totalCount = source.size),
-        )
+        // In COMPLETED: 贾行家 (1), 蔡钰 (1). 王路 drops to 0 -> falls back to 全部课程; 贾行家 stays selected.
+        val completedPool = SortAndFilterPolicy.filterByTab(source, SortAndFilterPolicy.ListTab.COMPLETED, ignored, remainingDays = ::remaining)
+        val completedCourses = SortAndFilterPolicy.summarizeCourses(completedPool, remainingDays = ::remaining)
+        assertEquals(2, completedCourses.totalCount)
+        assertEquals(listOf("贾行家", "蔡钰"), completedCourses.courses.map { it.course })
+        assertEquals(listOf(1, 1), completedCourses.courses.map { it.count })
+        assertEquals("贾行家", SortAndFilterPolicy.resolveCourseFilter("贾行家", completedCourses))
+        assertEquals(SortAndFilterPolicy.ALL_COURSES, SortAndFilterPolicy.resolveCourseFilter("王路", completedCourses))
+
+        // In DISMISSED: 刘勃 (1). 贾行家 drops to 0 -> falls back to 全部课程.
+        val dismissedPool = SortAndFilterPolicy.filterByTab(source, SortAndFilterPolicy.ListTab.DISMISSED, ignored, remainingDays = ::remaining)
+        val dismissedCourses = SortAndFilterPolicy.summarizeCourses(dismissedPool, remainingDays = ::remaining)
+        assertEquals(1, dismissedCourses.totalCount)
+        assertEquals(listOf("刘勃"), dismissedCourses.courses.map { it.course })
+        assertEquals(SortAndFilterPolicy.ALL_COURSES, SortAndFilterPolicy.resolveCourseFilter("贾行家", dismissedCourses))
+        assertEquals("刘勃", SortAndFilterPolicy.resolveCourseFilter("刘勃", dismissedCourses))
+
+        assertEquals("2 讲", SortAndFilterPolicy.countLabel(urgentPool.size))
     }
 
     @Test

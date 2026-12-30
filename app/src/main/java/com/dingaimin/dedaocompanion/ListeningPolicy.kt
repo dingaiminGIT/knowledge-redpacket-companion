@@ -179,12 +179,27 @@ object ListeningPolicy {
 
     data class PrimaryButtonState(val text: String, val enabled: Boolean)
 
-    fun primaryButtonState(busy: Boolean, displayedCount: Int, totalCount: Int): PrimaryButtonState =
+    fun primaryButtonState(
+        busy: Boolean,
+        displayedCount: Int,
+        totalCount: Int,
+        tab: SortAndFilterPolicy.ListTab = SortAndFilterPolicy.ListTab.PENDING,
+    ): PrimaryButtonState =
         when {
             busy -> PrimaryButtonState("正在切换…", false)
-            displayedCount > 0 -> PrimaryButtonState("从头连续播放 · $displayedCount 条", true)
             totalCount <= 0 -> PrimaryButtonState("刷新有效红包", true)
-            else -> PrimaryButtonState("没有可播放内容", false)
+            tab == SortAndFilterPolicy.ListTab.DISMISSED ->
+                if (displayedCount > 0) PrimaryButtonState("点上方「恢复」可回到待听", false)
+                else PrimaryButtonState("暂无不听内容", false)
+            tab == SortAndFilterPolicy.ListTab.COMPLETED ->
+                if (displayedCount > 0) PrimaryButtonState("从头重听 · $displayedCount 条", true)
+                else PrimaryButtonState("暂无有效期内已学内容", false)
+            tab == SortAndFilterPolicy.ListTab.URGENT ->
+                if (displayedCount > 0) PrimaryButtonState("从头连续播放 · $displayedCount 条", true)
+                else PrimaryButtonState("今明暂无到期内容", false)
+            else ->
+                if (displayedCount > 0) PrimaryButtonState("从头连续播放 · $displayedCount 条", true)
+                else PrimaryButtonState("暂无待听内容", false)
         }
 
     enum class Signal { PLAYING, PAUSED, STOPPED, ERROR, OTHER }

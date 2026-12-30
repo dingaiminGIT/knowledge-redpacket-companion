@@ -169,22 +169,56 @@ class ListeningPolicyTest {
         assertFalse(ListeningPolicy.shouldResetPendingScanOnBridgeReturn(true, null))
     }
 
-    @Test fun singlePrimaryButtonAlwaysStartsFromBeginningOrPromptsEmptyState() {
-        assertEquals(
-            ListeningPolicy.PrimaryButtonState("正在切换…", false),
-            ListeningPolicy.primaryButtonState(busy = true, displayedCount = 8, totalCount = 10),
-        )
+    @Test fun singlePrimaryButtonAdaptsToAllFourViewsAndBusyOrEmptyStates() {
+        // Busy always disables with switching copy regardless of tab.
+        for (tab in SortAndFilterPolicy.ListTab.values()) {
+            assertEquals(
+                ListeningPolicy.PrimaryButtonState("正在切换…", false),
+                ListeningPolicy.primaryButtonState(busy = true, displayedCount = 8, totalCount = 10, tab = tab),
+            )
+        }
+        // Unsynced / zero valid total always prompts refresh regardless of tab.
+        for (tab in SortAndFilterPolicy.ListTab.values()) {
+            assertEquals(
+                ListeningPolicy.PrimaryButtonState("刷新有效红包", true),
+                ListeningPolicy.primaryButtonState(busy = false, displayedCount = 0, totalCount = 0, tab = tab),
+            )
+        }
+        // PENDING
         assertEquals(
             ListeningPolicy.PrimaryButtonState("从头连续播放 · 8 条", true),
-            ListeningPolicy.primaryButtonState(busy = false, displayedCount = 8, totalCount = 10),
+            ListeningPolicy.primaryButtonState(busy = false, displayedCount = 8, totalCount = 10, tab = SortAndFilterPolicy.ListTab.PENDING),
         )
         assertEquals(
-            ListeningPolicy.PrimaryButtonState("刷新有效红包", true),
-            ListeningPolicy.primaryButtonState(busy = false, displayedCount = 0, totalCount = 0),
+            ListeningPolicy.PrimaryButtonState("暂无待听内容", false),
+            ListeningPolicy.primaryButtonState(busy = false, displayedCount = 0, totalCount = 10, tab = SortAndFilterPolicy.ListTab.PENDING),
+        )
+        // URGENT
+        assertEquals(
+            ListeningPolicy.PrimaryButtonState("从头连续播放 · 3 条", true),
+            ListeningPolicy.primaryButtonState(busy = false, displayedCount = 3, totalCount = 10, tab = SortAndFilterPolicy.ListTab.URGENT),
         )
         assertEquals(
-            ListeningPolicy.PrimaryButtonState("没有可播放内容", false),
-            ListeningPolicy.primaryButtonState(busy = false, displayedCount = 0, totalCount = 10),
+            ListeningPolicy.PrimaryButtonState("今明暂无到期内容", false),
+            ListeningPolicy.primaryButtonState(busy = false, displayedCount = 0, totalCount = 10, tab = SortAndFilterPolicy.ListTab.URGENT),
+        )
+        // COMPLETED
+        assertEquals(
+            ListeningPolicy.PrimaryButtonState("从头重听 · 5 条", true),
+            ListeningPolicy.primaryButtonState(busy = false, displayedCount = 5, totalCount = 10, tab = SortAndFilterPolicy.ListTab.COMPLETED),
+        )
+        assertEquals(
+            ListeningPolicy.PrimaryButtonState("暂无有效期内已学内容", false),
+            ListeningPolicy.primaryButtonState(busy = false, displayedCount = 0, totalCount = 10, tab = SortAndFilterPolicy.ListTab.COMPLETED),
+        )
+        // DISMISSED
+        assertEquals(
+            ListeningPolicy.PrimaryButtonState("点上方「恢复」可回到待听", false),
+            ListeningPolicy.primaryButtonState(busy = false, displayedCount = 4, totalCount = 10, tab = SortAndFilterPolicy.ListTab.DISMISSED),
+        )
+        assertEquals(
+            ListeningPolicy.PrimaryButtonState("暂无不听内容", false),
+            ListeningPolicy.primaryButtonState(busy = false, displayedCount = 0, totalCount = 10, tab = SortAndFilterPolicy.ListTab.DISMISSED),
         )
     }
 

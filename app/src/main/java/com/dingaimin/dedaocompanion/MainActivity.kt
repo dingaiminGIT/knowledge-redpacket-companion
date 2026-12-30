@@ -80,10 +80,9 @@ class MainActivity : Activity() {
     private var syncNotice = ""
     private var currentSortOrder: Int = SortAndFilterPolicy.SORT_URGENT
     private var selectedCourse: String = SortAndFilterPolicy.ALL_COURSES
-    private var hideCompleted: Boolean = false
-    private var hideIgnored: Boolean = false
-    private var urgentOnly: Boolean = false
-    private var latestUrgentCount: Int = 0
+    private var currentTab: SortAndFilterPolicy.ListTab = SortAndFilterPolicy.ListTab.PENDING
+    private var latestTabCounts: SortAndFilterPolicy.TabCounts =
+        SortAndFilterPolicy.TabCounts(0, 0, 0, 0)
     private var pinnedCourses: List<String> = emptyList()
     private var latestCourseSnapshot: SortAndFilterPolicy.CourseFilterSnapshot =
         SortAndFilterPolicy.CourseFilterSnapshot(0, 0, emptyList())
@@ -118,11 +117,8 @@ class MainActivity : Activity() {
     private var courseCapsuleText: TextView? = null
     private var courseCapsuleCount: TextView? = null
     private var courseCapsuleArrow: TextView? = null
-    private var summaryLabel: TextView? = null
-    private var urgentOnlyChip: TextView? = null
+    private var tabViews: Map<SortAndFilterPolicy.ListTab, TextView> = emptyMap()
     private var syncNoticeBanner: TextView? = null
-    private var hideCompletedChip: TextView? = null
-    private var hideIgnoredChip: TextView? = null
     private var primaryAction: Button? = null
     private var refreshAction: Button? = null
     private var skipDismissAction: ImageButton? = null
@@ -332,8 +328,7 @@ class MainActivity : Activity() {
             uiPrefs.getString("course_filter", SortAndFilterPolicy.ALL_COURSES)
                 ?.takeUnless { it.isBlank() }
                 ?: SortAndFilterPolicy.ALL_COURSES
-        hideCompleted = uiPrefs.getBoolean("hide_completed", false)
-        hideIgnored = uiPrefs.getBoolean("hide_ignored", false)
+        currentTab = SortAndFilterPolicy.ListTab.PENDING
         pinnedCourses = loadPinnedCourses()
 
         val pickers: LinearLayout = LinearLayout(this)
@@ -417,72 +412,39 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
         )
 
-        val statusFilterRow: LinearLayout = LinearLayout(this)
-        statusFilterRow.setOrientation(LinearLayout.HORIZONTAL)
-        statusFilterRow.setGravity(Gravity.CENTER_VERTICAL)
-        statusFilterRow.setPadding(dp(14), 0, dp(14), dp(6))
+        val tabRow: LinearLayout = LinearLayout(this)
+        tabRow.setOrientation(LinearLayout.HORIZONTAL)
+        tabRow.setGravity(Gravity.CENTER_VERTICAL)
+        tabRow.setPadding(dp(14), 0, dp(14), dp(6))
 
-        summaryLabel = text("0 讲", 12, SUMMARY_INK, Typeface.NORMAL).apply {
-            textSize = 12f
-            typeface = MEDIUM_TYPEFACE
-            setSingleLine(true)
-            includeFontPadding = false
-        }
-        statusFilterRow.addView(
-            summaryLabel,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
-        )
-
-        urgentOnlyChip = TextView(this).apply {
-            textSize = 11.5f
-            gravity = Gravity.CENTER
-            setSingleLine(true)
-            includeFontPadding = false
-            setPadding(dp(8), 0, dp(8), 0)
-            isClickable = true
-            isFocusable = true
-            visibility = View.GONE
-            setOnClickListener {
-                urgentOnly = !urgentOnly
-                applyFilters()
+        val builtTabs = linkedMapOf<SortAndFilterPolicy.ListTab, TextView>()
+        SortAndFilterPolicy.ListTab.values().forEachIndexed { index, tab ->
+            val tabView = TextView(this).apply {
+                textSize = 12f
+                gravity = Gravity.CENTER
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+                includeFontPadding = false
+                setPadding(dp(4), 0, dp(4), 0)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    if (currentTab != tab) {
+                        currentTab = tab
+                        applyFilters()
+                    }
+                }
             }
+            val tabParams = LinearLayout.LayoutParams(0, dp(32), 1f).apply {
+                if (index > 0) marginStart = dp(6)
+            }
+            tabRow.addView(tabView, tabParams)
+            builtTabs[tab] = tabView
         }
-        val urgentChipParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            dp(28),
-        ).apply { marginStart = dp(6) }
-        statusFilterRow.addView(urgentOnlyChip, urgentChipParams)
-
-        statusFilterRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-
-        hideCompletedChip = buildFilterChip("隐藏已学") {
-            hideCompleted = !hideCompleted
-            getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean("hide_completed", hideCompleted)
-                .apply()
-            applyFilters()
-        }
-        statusFilterRow.addView(
-            hideCompletedChip,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)),
-        )
-
-        hideIgnoredChip = buildFilterChip("隐藏不听") {
-            hideIgnored = !hideIgnored
-            getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean("hide_ignored", hideIgnored)
-                .apply()
-            applyFilters()
-        }
-        val ignoredChipParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply {
-            marginStart = dp(5)
-        }
-        statusFilterRow.addView(hideIgnoredChip, ignoredChipParams)
+        tabViews = builtTabs
 
         root.addView(
-            statusFilterRow,
+            tabRow,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
         )
 
@@ -760,7 +722,8 @@ class MainActivity : Activity() {
         val state = ListeningPolicy.primaryButtonState(
             busy = request.pending && !request.expired,
             displayedCount = displayedItems.size,
-            totalCount = allItems.size,
+            totalCount = latestTabCounts.totalValid,
+            tab = currentTab,
         )
         primaryAction?.text = state.text
         primaryAction?.isEnabled = state.enabled
@@ -1001,9 +964,14 @@ class MainActivity : Activity() {
 
     private fun startContinuousPlayback(resume: Boolean = false) {
         if (request.pending && !request.expired) return
+        if (!resume && latestTabCounts.totalValid <= 0) {
+            requestPageScan()
+            return
+        }
+        if (!resume && currentTab == SortAndFilterPolicy.ListTab.DISMISSED) return
         val startOrder = displayedItems.toList()
         if (!resume && startOrder.isEmpty()) {
-            requestPageScan()
+            if (allItems.isEmpty()) requestPageScan()
             return
         }
         if (!isNotificationListenerEnabled) {
@@ -1588,7 +1556,7 @@ class MainActivity : Activity() {
         } else {
             displayedItems.clear()
             playOrder = emptyList()
-            latestUrgentCount = 0
+            latestTabCounts = SortAndFilterPolicy.TabCounts(0, 0, 0, 0)
             latestCourseSnapshot = SortAndFilterPolicy.CourseFilterSnapshot(0, 0, emptyList())
             updateFilterControls()
             updatePrimary()
@@ -1611,19 +1579,39 @@ class MainActivity : Activity() {
             state == PlaybackState.STATE_CONNECTING
         val isSwitching = (request.pending && !request.expired) || switchingToTitle.isNotBlank()
         val current = QueueStore.current(this)
+        val previewCandidates =
+            if (currentTab == SortAndFilterPolicy.ListTab.DISMISSED) {
+                val pendingPool =
+                    SortAndFilterPolicy.filterByTab(
+                        source = allItems,
+                        tab = SortAndFilterPolicy.ListTab.PENDING,
+                        ignoredKeys = ignoredItemKeys(),
+                        removedKeys = removedQueueKeys(),
+                        remainingDays = ::remaining,
+                    )
+                SortAndFilterPolicy.sort(
+                    items = pendingPool,
+                    sortOrder = currentSortOrder,
+                    customOrderKeys = loadCustomQueueOrder(),
+                    pinnedCourses = pinnedCourses.toSet(),
+                    remainingDays = ::remaining,
+                )
+            } else {
+                displayedItems.toList()
+            }
         val action = ListeningPolicy.decidePreviewQueueAfterRefresh(
             isPlaying = isPlaying,
             isSwitching = isSwitching,
             currentItem = current,
             validItems = allItems,
-            displayedItems = displayedItems,
+            displayedItems = previewCandidates,
             remainingDays = ::remaining,
         )
         if (action == ListeningPolicy.PreviewQueueAction.KEEP) return
         if (current != null) evictedPreviewTitle = current.title
         val updatedQueue =
             if (action == ListeningPolicy.PreviewQueueAction.REPLACE_WITH_DISPLAYED) {
-                displayedItems.toList()
+                previewCandidates
             } else {
                 emptyList()
             }
@@ -1693,36 +1681,25 @@ class MainActivity : Activity() {
         renderedDay = LocalDate.now()
         val ignored = ignoredItemKeys()
         val removed = removedQueueKeys()
-        val baseEligiblePool =
-            SortAndFilterPolicy.filterEligiblePool(
-                source = allItems,
-                hideCompleted = hideCompleted,
-                hideIgnored = hideIgnored,
-                ignoredKeys = ignored,
-                removedKeys = removed,
-                urgentOnly = false,
-                remainingDays = ::remaining,
-            )
-        val effectivePool =
-            if (urgentOnly) {
-                SortAndFilterPolicy.filterEligiblePool(
-                    source = allItems,
-                    hideCompleted = hideCompleted,
-                    hideIgnored = hideIgnored,
-                    ignoredKeys = ignored,
-                    removedKeys = removed,
-                    urgentOnly = true,
-                    remainingDays = ::remaining,
-                )
-            } else {
-                baseEligiblePool
-            }
-        latestCourseSnapshot = SortAndFilterPolicy.summarizeCourses(effectivePool, pinnedCourses, ::remaining)
+        latestTabCounts = SortAndFilterPolicy.countTabs(
+            source = allItems,
+            ignoredKeys = ignored,
+            removedKeys = removed,
+            remainingDays = ::remaining,
+        )
+        val tabPool = SortAndFilterPolicy.filterByTab(
+            source = allItems,
+            tab = currentTab,
+            ignoredKeys = ignored,
+            removedKeys = removed,
+            remainingDays = ::remaining,
+        )
+        latestCourseSnapshot = SortAndFilterPolicy.summarizeCourses(tabPool, pinnedCourses, ::remaining)
         if (allItems.isNotEmpty()) {
             val resolved = SortAndFilterPolicy.resolveCourseFilter(selectedCourse, latestCourseSnapshot)
             if (resolved != selectedCourse) {
                 selectedCourse = resolved
-                if (!urgentOnly) {
+                if (currentTab == SortAndFilterPolicy.ListTab.PENDING) {
                     getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
                         .edit()
                         .putString("course_filter", selectedCourse)
@@ -1730,13 +1707,9 @@ class MainActivity : Activity() {
                 }
             }
         }
-        val urgentScope =
-            if (selectedCourse == SortAndFilterPolicy.ALL_COURSES) baseEligiblePool
-            else baseEligiblePool.filter { it.course == selectedCourse }
-        latestUrgentCount = SortAndFilterPolicy.countUrgent(urgentScope, ::remaining)
         val ordered =
             SortAndFilterPolicy.filterAndSort(
-                eligiblePool = effectivePool,
+                eligiblePool = tabPool,
                 selectedCourse = selectedCourse,
                 sortOrder = currentSortOrder,
                 customOrderKeys = loadCustomQueueOrder(),
@@ -1780,25 +1753,8 @@ class MainActivity : Activity() {
             contentDescription = "按课程筛选：$displayCourse，共 $courseCount 讲"
         }
 
-        summaryLabel?.text = SortAndFilterPolicy.countLabel(displayedItems.size)
-        urgentOnlyChip?.let { chip ->
-            if (latestUrgentCount == 0 && !urgentOnly) {
-                chip.visibility = View.GONE
-            } else {
-                chip.visibility = View.VISIBLE
-                chip.text = SortAndFilterPolicy.urgentChipLabel(latestUrgentCount, urgentOnly)
-                if (urgentOnly) {
-                    chip.setTextColor(Color.WHITE)
-                    chip.typeface = Typeface.DEFAULT_BOLD
-                    chip.background = capsuleRipple(ORANGE, ORANGE, 14)
-                } else {
-                    chip.setTextColor(ORANGE)
-                    chip.typeface = MEDIUM_TYPEFACE
-                    chip.background = capsuleRipple(CHIP_ORANGE_BG, URGENT_OFF_BORDER, 14)
-                }
-                chip.contentDescription =
-                    "只看今明到期，共 ${latestUrgentCount} 讲，${if (urgentOnly) "已开启" else "未开启"}"
-            }
+        tabViews.forEach { (tab, view) ->
+            styleListTab(view, tab, latestTabCounts.countFor(tab), tab == currentTab)
         }
         syncNoticeBanner?.apply {
             if (syncNotice.isNotBlank()) {
@@ -1808,33 +1764,34 @@ class MainActivity : Activity() {
                 visibility = View.GONE
             }
         }
-        hideCompletedChip?.let { styleFilterChip(it, "隐藏已学", hideCompleted) }
-        hideIgnoredChip?.let { styleFilterChip(it, "隐藏不听", hideIgnored) }
     }
 
-    private fun buildFilterChip(label: String, onToggle: () -> Unit): TextView =
-        TextView(this).apply {
-            textSize = 11.5f
-            gravity = Gravity.CENTER
-            setSingleLine(true)
-            includeFontPadding = false
-            setPadding(dp(8), 0, dp(8), 0)
-            isClickable = true
-            isFocusable = true
-            setOnClickListener { onToggle() }
-            styleFilterChip(this, label, false)
+    private fun styleListTab(
+        tabView: TextView,
+        tab: SortAndFilterPolicy.ListTab,
+        count: Int,
+        selected: Boolean,
+    ) {
+        tabView.text = "${tab.label} $count"
+        when {
+            selected -> {
+                tabView.setTextColor(Color.WHITE)
+                tabView.typeface = Typeface.DEFAULT_BOLD
+                tabView.background = capsuleRipple(ORANGE, ORANGE, 10)
+            }
+            tab == SortAndFilterPolicy.ListTab.URGENT && count > 0 -> {
+                tabView.setTextColor(ORANGE)
+                tabView.typeface = MEDIUM_TYPEFACE
+                tabView.background = capsuleRipple(TAB_URGENT_BG, TAB_URGENT_BORDER, 10)
+            }
+            else -> {
+                tabView.setTextColor(if (count > 0) SUMMARY_INK else TAB_ZERO_INK)
+                tabView.typeface = if (count > 0) MEDIUM_TYPEFACE else Typeface.DEFAULT
+                tabView.background = capsuleRipple(Color.WHITE, TAB_NEUTRAL_BORDER, 10)
+            }
         }
-
-    private fun styleFilterChip(chip: TextView, label: String, active: Boolean) {
-        chip.text = if (active) "✓ $label" else label
-        chip.setTextColor(if (active) ORANGE else MUTED)
-        chip.typeface = if (active) MEDIUM_TYPEFACE else Typeface.DEFAULT
-        chip.background = capsuleRipple(
-            if (active) CHIP_ORANGE_BG else CHIP_GRAY_BG,
-            if (active) ACTIVE_ORANGE_BORDER else CHIP_GRAY_BORDER,
-            15,
-        )
-        chip.contentDescription = "$label：${if (active) "已开启" else "未开启"}"
+        tabView.contentDescription =
+            "${tab.label}，${count} 讲，${if (selected) "已选中" else "点击查看"}"
     }
 
     private fun showSortPickerDialog() {
@@ -1911,13 +1868,11 @@ class MainActivity : Activity() {
         renderedDay = LocalDate.now()
         fun computeSnapshot(): SortAndFilterPolicy.CourseFilterSnapshot {
             val pool =
-                SortAndFilterPolicy.filterEligiblePool(
+                SortAndFilterPolicy.filterByTab(
                     source = allItems,
-                    hideCompleted = hideCompleted,
-                    hideIgnored = hideIgnored,
+                    tab = currentTab,
                     ignoredKeys = ignoredItemKeys(),
                     removedKeys = removedQueueKeys(),
-                    urgentOnly = urgentOnly,
                     remainingDays = ::remaining,
                 )
             return SortAndFilterPolicy.summarizeCourses(pool, pinnedCourses, ::remaining)
@@ -2281,14 +2236,17 @@ class MainActivity : Activity() {
         updatePrimary()
         if (displayedItems.isEmpty()) {
             val emptyMessage = when {
-                allItems.isEmpty() -> "还没有同步到有效内容"
-                urgentOnly -> "今明到期下暂无内容，可点上方「✓ 今明」取消筛选"
-                else -> "当前筛选下没有内容"
+                latestTabCounts.totalValid <= 0 -> "还没有同步到有效内容"
+                currentTab == SortAndFilterPolicy.ListTab.PENDING -> "有效红包都听完啦，可切到「已学」重听"
+                currentTab == SortAndFilterPolicy.ListTab.URGENT -> "今明两天没有即将到期的待听内容"
+                currentTab == SortAndFilterPolicy.ListTab.COMPLETED -> "有效期内暂无已学完的内容"
+                else -> "暂无标记不听的内容"
             }
             renderEmpty(emptyMessage)
             return
         }
-        if (!getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
+        if (currentTab != SortAndFilterPolicy.ListTab.DISMISSED &&
+            !getSharedPreferences("ui_preferences", Context.MODE_PRIVATE)
                 .getBoolean("item_actions_discovered", false)) {
             val itemActionsHint = text("左滑或长按内容可标记不听", 12, MUTED, Typeface.NORMAL).apply {
                 setPadding(dp(16), dp(2), dp(16), dp(6))
@@ -2367,15 +2325,21 @@ class MainActivity : Activity() {
             itemTitle.setMaxLines(2)
             itemTitle.setEllipsize(TextUtils.TruncateAt.END)
             val ignored: Boolean = QueuePolicy.stableKey(item) in ignoredKeys
+            val isDismissedTab = currentTab == SortAndFilterPolicy.ListTab.DISMISSED
             val canRead = item.hasArticleTextLink
             val metaRow = LinearLayout(this)
             metaRow.gravity = Gravity.CENTER_VERTICAL
             val validity = text(expiry(item), 12,
                 if (remaining(item) in listOf(0L, 1L)) ORANGE else INK, Typeface.BOLD)
-            val secondary = listOfNotNull(if (canRead) "看原文" else null,
-                if (item.completed) "已学完" else null, if (ignored) "不听" else null)
-                .joinToString(" · ")
-            val actionHint = text(secondary, 11, if (canRead) ORANGE else MUTED, Typeface.NORMAL)
+            val secondary = if (isDismissedTab) {
+                listOfNotNull("点此试听", if (item.completed) "已学完" else null)
+                    .joinToString(" · ")
+            } else {
+                listOfNotNull(if (canRead) "看原文" else null,
+                    if (item.completed) "已学完" else null, if (ignored) "不听" else null)
+                    .joinToString(" · ")
+            }
+            val actionHint = text(secondary, 11, if (!isDismissedTab && canRead) ORANGE else MUTED, Typeface.NORMAL)
             actionHint.setSingleLine(true)
             actionHint.ellipsize = TextUtils.TruncateAt.END
             actionHint.setPadding(dp(8), 0, 0, 0)
@@ -2388,29 +2352,61 @@ class MainActivity : Activity() {
             lateinit var swipeRow: SwipeRevealLayout
             val playItem = View.OnClickListener {
                 if (!swipeRow.closeIfRevealed()) {
-                    val saved = queue()
-                    selectItem(item, if (ListeningPolicy.index(saved, QueuePolicy.stableKey(item)) >= 0)
-                        saved else displayedItems.toList())
+                    if (isDismissedTab) {
+                        selectItem(item, listOf(item))
+                    } else {
+                        val saved = queue()
+                        selectItem(item, if (ListeningPolicy.index(saved, QueuePolicy.stableKey(item)) >= 0)
+                            saved else displayedItems.toList())
+                    }
                     renderItems()
                 }
-            }
-            val play = mediaButton("播放 " + item.title, MediaIcon.Kind.PLAY, playItem, false)
-            play.setImageDrawable(MediaIcon(MediaIcon.Kind.PLAY, if (selected) ORANGE else MUTED, dp(24)))
-            row.addView(play, LinearLayout.LayoutParams(dp(48), dp(48)))
-            if (canRead) {
-                row.setOnClickListener {
-                    if (!swipeRow.closeIfRevealed()) openArticleText(item)
-                }
-            } else {
-                row.setOnClickListener(playItem)
             }
             val manageItem = View.OnLongClickListener {
                 swipeRow.close()
                 showItemActions(row, item)
                 true
             }
+            if (isDismissedTab) {
+                val restorePill = TextView(this).apply {
+                    text = "恢复"
+                    textSize = 12f
+                    typeface = MEDIUM_TYPEFACE
+                    setTextColor(ORANGE)
+                    gravity = Gravity.CENTER
+                    setSingleLine(true)
+                    includeFontPadding = false
+                    setPadding(dp(14), 0, dp(14), 0)
+                    background = capsuleRipple(TAB_URGENT_BG, ACTIVE_ORANGE_BORDER, 15)
+                    contentDescription = "恢复 ${item.title}"
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        if (!swipeRow.closeIfRevealed()) {
+                            setItemIgnored(item, false, allowUndo = true)
+                        }
+                    }
+                    setOnLongClickListener(manageItem)
+                }
+                row.addView(
+                    restorePill,
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)),
+                )
+                row.setOnClickListener(playItem)
+            } else {
+                val play = mediaButton("播放 " + item.title, MediaIcon.Kind.PLAY, playItem, false)
+                play.setImageDrawable(MediaIcon(MediaIcon.Kind.PLAY, if (selected) ORANGE else MUTED, dp(24)))
+                play.setOnLongClickListener(manageItem)
+                row.addView(play, LinearLayout.LayoutParams(dp(48), dp(48)))
+                if (canRead) {
+                    row.setOnClickListener {
+                        if (!swipeRow.closeIfRevealed()) openArticleText(item)
+                    }
+                } else {
+                    row.setOnClickListener(playItem)
+                }
+            }
             row.setOnLongClickListener(manageItem)
-            play.setOnLongClickListener(manageItem)
             val ignore: Button = compactButton(
                 if (ignored) "恢复收听" else "不听这讲",
                 { setItemIgnored(item, !ignored) },
@@ -2963,7 +2959,12 @@ class MainActivity : Activity() {
         handler.removeCallbacks(hideIgnoreFeedback)
         dismissUndoSnapshot = undoSnapshot
         bar.removeAllViews()
-        val message = text(if (ignored) "已标记不听" else "已恢复收听", 13, Color.WHITE, Typeface.NORMAL).apply {
+        val feedbackText = when {
+            ignored -> "已标记不听"
+            item.completed -> "已恢复至已学"
+            else -> "已恢复至待听"
+        }
+        val message = text(feedbackText, 13, Color.WHITE, Typeface.NORMAL).apply {
             textSize = 13.5f
             typeface = MEDIUM_TYPEFACE
             setSingleLine(true)
@@ -3130,17 +3131,16 @@ class MainActivity : Activity() {
         val itemKey = QueuePolicy.stableKey(item)
         if ((itemKey in ignoredItemKeys()) == ignored) return
         val currentItem = currentPlayerItem()
-        if (ignored && hideIgnored && currentItem != null && QueuePolicy.stableKey(currentItem) == itemKey) {
+        if (ignored && currentItem != null && QueuePolicy.stableKey(currentItem) == itemKey) {
             dismissItemAndAdvance(item, allowUndo = allowUndo)
             return
         }
-        if (ignored && hideIgnored &&
-            ListeningPolicy.index(queue(), itemKey) >= 0) {
+        if (ignored && ListeningPolicy.index(queue(), itemKey) >= 0) {
             removeQueueItem(item, ignore = true)
             if (allowUndo) showIgnoreFeedback(item, ignored)
             return
         }
-        if (!ignored && request.pinned && hideIgnored) {
+        if (!ignored && request.pinned) {
             val restored = ListeningPolicy.restore(queue(), listOf(item), setOf(itemKey))
             val current = ListeningPolicy.index(restored, request.key)
             if (current >= 0) QueueStore.save(this, restored, current)
@@ -3737,9 +3737,10 @@ class MainActivity : Activity() {
         private val SHEET_OPTION_BG: Int = 0xFFF8F9FA.toInt()
         private val ACTIVE_ORANGE_BORDER: Int = Color.rgb(255, 184, 153)
         private val ACTIVE_SUBTITLE: Int = Color.rgb(168, 92, 58)
-        private val CHIP_ORANGE_BG: Int = Color.rgb(255, 242, 234)
-        private val URGENT_OFF_BORDER: Int = Color.rgb(255, 214, 194)
-        private val CHIP_GRAY_BG: Int = Color.rgb(241, 242, 244)
+        private val TAB_URGENT_BG: Int = 0xFFFFF4EC.toInt()
+        private val TAB_URGENT_BORDER: Int = 0xFFFFD5BE.toInt()
+        private val TAB_NEUTRAL_BORDER: Int = 0xFFE5E7EB.toInt()
+        private val TAB_ZERO_INK: Int = 0xFF9CA3AF.toInt()
         private val CHIP_GRAY_BORDER: Int = Color.rgb(226, 228, 232)
         private val BADGE_ORANGE_BG: Int = Color.rgb(255, 228, 212)
         private val BADGE_GRAY_BG: Int = Color.rgb(242, 243, 245)
